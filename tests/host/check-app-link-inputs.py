@@ -135,6 +135,17 @@ with tempfile.TemporaryDirectory(prefix='madeira-app-link-') as folder:
     typedef struct { PEB *Peb; struct { HANDLE UniqueProcess, UniqueThread; } ClientId; } TEB;
     static _Thread_local TEB *active_teb;
     static TEB *NtCurrentTeb(void) { return active_teb; }
+    /* What the snapshot's versions also use: the process-wide fallbacks and the unix thread data. */
+    static PEB *peb;
+    static unsigned int pid;
+    #define ULongToHandle(x) ((HANDLE)(uintptr_t)(x))
+    struct ntdll_thread_data { uintptr_t tid; };
+    static struct ntdll_thread_data *get_thread_data(void)
+    {
+        static _Thread_local struct ntdll_thread_data data;
+        data.tid = (uintptr_t)active_teb->ClientId.UniqueThread;
+        return &data;
+    }
     ''' + '\n'.join(function(env_source, head) for head in heads) + '''
     static void *check_guest(void *arg)
     {
