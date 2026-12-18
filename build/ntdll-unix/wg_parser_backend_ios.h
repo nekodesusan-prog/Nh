@@ -28,9 +28,6 @@ enum mav_backend_codec
 {
     MAV_BACKEND_H264 = 1,       /* extradata: avcC (ISO/IEC 14496-15), length-prefixed NAL packets */
     MAV_BACKEND_HEVC = 2,       /* extradata: hvcC, length-prefixed NAL packets */
-    MAV_BACKEND_MPEG1 = 3,      /* MPEG-1 video elementary packets (no extradata) */
-    MAV_BACKEND_MPEG2 = 4,      /* MPEG-2 video elementary packets (no extradata) */
-    MAV_BACKEND_VP9 = 5,        /* VP9 frames as the mov/MP4 demuxer gives them (vpcC extradata, ignored) */
     MAV_BACKEND_AAC = 16,       /* extradata: AudioSpecificConfig, one raw access unit per packet */
 };
 
@@ -63,6 +60,11 @@ struct mav_video_backend
     /* after a seek: forget reference pictures; nothing is emitted */
     void (*flush)( void *dec );
     void (*close)( void *dec );
+    /* OPTIONAL (NULL: nothing is held back).  At end of stream: emit every
+     * picture the decoder still holds, the way decode() does.  Added for the
+     * core's own libavcodec backend (soft-video), whose decoders keep a
+     * picture back for B-frames. */
+    void (*drain)( void *dec, mav_vframe_emit emit, void *ctx );
 };
 
 struct mav_audio_backend

@@ -201,9 +201,6 @@ enum ResolutionChoices {
     static let defaultBudget = 1
     static let widescreen = [(960, 540), (1280, 720), (1600, 900), (1920, 1080), (2560, 1440)]
     static let classic = [(640, 480), (800, 600), (1024, 768), (1280, 960)]
-    /// Smaller sizes that games list in their own menus (KINGDOM HEARTS III offers
-    /// 960x600 ... 1176x664): picking the same size here keeps the game full screen.
-    static let more = [(960, 600), (960, 720), (1024, 600), (1024, 640), (1152, 648), (1176, 664)]
 
     static func aspect(_ s: Screen) -> Double {
         s.points.height > 0 ? Double(s.points.width / s.points.height) : 16.0 / 9
@@ -224,6 +221,32 @@ enum ResolutionChoices {
 
     static func defaultSize(for s: Screen = screen) -> (w: Int, h: Int) { shape(s, pixels: budgets[defaultBudget].pixels) }
     static var defaultValue: String { let d = defaultSize(); return "\(d.w)x\(d.h)" }
+
+    /// The global Resolution (Settings > Display and Graphics, `desktop-size` in madeira.cfg),
+    /// or nil when unset or out of range.
+    static var globalValue: String? {
+        guard let txt = MadeiraConfig.get("desktop-size") else { return nil }
+        let p = txt.lowercased().split(separator: "x").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        guard p.count == 2, p[0] >= 640, p[1] >= 360, p[0] <= 3840, p[1] <= 2160 else { return nil }
+        return "\(p[0])x\(p[1])"
+    }
+
+    /// A game's Resolution as launched: an entry still on the plain default value ("use
+    /// Settings") follows the global one; any other stored value is the game's own and stays.
+    static func effective(_ own: String) -> String {
+        own == defaultValue ? (globalValue ?? own) : own
+    }
+
+    /// default-resolution-label: a game's Resolution picker names the plain default choice after
+    /// the global Resolution it follows ("Settings default · 1280×720"), so a game on it is seen to
+    /// use Settings. Unchanged when no global one is set, when it equals the default, or with
+    /// env.MADEIRA_RES_SETTINGS_LABEL = 0.
+    static func gameLabel(_ c: Choice) -> String {
+        guard c.value == defaultValue, let g = globalValue, g != defaultValue,
+              (MadeiraConfig.get("env.MADEIRA_RES_SETTINGS_LABEL") ?? ProcessInfo.processInfo.environment["MADEIRA_RES_SETTINGS_LABEL"]) != "0"
+        else { return c.label }
+        return "Settings default · " + g.replacingOccurrences(of: "x", with: "×")
+    }
 
     /// madeira-bcd: the screen's shape at `lines` lines, the width a multiple of 8.
     static func lines(_ s: Screen, _ lines: Int) -> (w: Int, h: Int) {
@@ -267,11 +290,6 @@ enum ResolutionChoices {
             if !rest.isEmpty {
                 out.append(Group(title: "\(name) · \(note)", choices: rest.map { Choice(w: $0.0, h: $0.1, label: "\($0.0)×\($0.1)") }))
             }
-        }
-        let listed = out.flatMap { $0.choices }
-        let rest = more.filter { size in !listed.contains(where: { $0.w == size.0 && $0.h == size.1 }) }
-        if !rest.isEmpty {
-            out.append(Group(title: "More sizes · match the game's own menu", choices: rest.map { Choice(w: $0.0, h: $0.1, label: "\($0.0)×\($0.1)") }))
         }
         return out
     }

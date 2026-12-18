@@ -28,6 +28,15 @@
  * decoded by VideoToolbox / AudioToolbox (wg_parser_apple_ios.c).
  * MADEIRA_WG_VIDEO=0 (read by the glue) restores the MP3/WAV-only behaviour.
  *
+ * soft-video: Resident Evil Village (64-bit, MADEIRA_WG_64BIT=1) opens its
+ * intro video the same way, and the source resolver picked ".asf" for it --
+ * its handler, mfasfsrcsnk.dll, is absent, so it reached this core, which had
+ * no ASF demuxer.  ASF (WMV video, WMA audio), MPEG-1/2 program streams and
+ * raw MPEG video are now accepted, with WMV 7/8/9, VC-1 and MPEG-1/2 video
+ * decoded by libavcodec in software (the core's own backend, below; Apple's
+ * VideoToolbox has none of them) and WMA by libavcodec.
+ * MADEIRA_WG_SOFT_VIDEO=0 restores the MP3 / WAV / MP4-only behaviour.
+ *
  * WHAT IS IMPLEMENTED
  * -------------------
  * The subset of wg_parser.c's semantics that quartz_parser.c and
@@ -49,8 +58,8 @@
  *     An unsupported codec is logged with its libavcodec id.
  *
  *   - STREAMS.  An MP3/WAV file exposes its first audio stream.  An MP4
- *     exposes its first video stream and its first audio stream, in container
- *     order.  An MP4 whose video cannot be decoded is refused outright; one
+ *     (and, soft-video, an ASF / MPEG file) exposes its first video stream
+ *     and its first audio stream, in container order.  An MP4 whose video cannot be decoded is refused outright; one
  *     whose audio cannot be decoded exposes the video alone (logged).
  *
  *   - one demuxer, several consumers.  wg_parser.c runs a GStreamer thread
@@ -100,7 +109,6 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -108,7 +116,6 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
-#include <libavutil/intreadwrite.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
 #include <libavutil/samplefmt.h>
@@ -169,9 +176,8 @@ enum mav_codec_kind
     MAV_CODEC_AAC = 3,
     MAV_CODEC_H264 = 4,
     MAV_CODEC_HEVC = 5,
-    MAV_CODEC_MPEG1 = 6,
-    MAV_CODEC_MPEG2 = 7,
-    MAV_CODEC_VP9 = 8,
+    MAV_CODEC_WMA = 6,          /* soft-video: WMA 1/2/Pro/Lossless on libavcodec */
+    MAV_CODEC_SOFT_VIDEO = 7,   /* soft-video: WMV/VC-1/MPEG-1/2 on libavcodec */
 };
 
 struct mav_output
@@ -262,6 +268,11 @@ static int mav_seek( struct mav_parser *p, unsigned int stream, int set_start, u
 /* An ISO media file with a recognisable ftyp/moov/mdat scores 100; half of
  * that is the floor for accepting one without a file name. */
 #define MAV_MIN_MOV_PROBE_SCORE (AVPROBE_SCORE_MAX / 2)
+/* soft-video: ASF (a GUID, 100) and raw MPEG video (51) use the MP4 floor.
+ * An MPEG program stream read without a file name probes at 25-26 (pack and
+ * system headers, no extension to add to it); FFmpeg's own low-score line is
+ * AVPROBE_SCORE_RETRY (25), so that is its floor. */
+#define MAV_MIN_MPEGPS_PROBE_SCORE AVPROBE_SCORE_RETRY
 /* Consecutive undecodable packets before the stream is ended rather than
  * spun on. */
 #define MAV_MAX_DECODE_ERRORS 512
@@ -291,275 +302,17 @@ static void mav_configure( int video_allowed, const struct mav_video_backend *vi
     mav_native_pix = native ? native : MAV_PIX_NV12;
 }
 
-/* ---- [wg-time]: how long a connect, a seek and the first picture after one
- * take, one line each (not deduplicated, bounded), so a hitch when a game
- * starts or loops a movie can be measured from a device log. ---- */
-static double mav_now(void)
+/* soft-video: ASF (WMV / WMA), MPEG-1/2 program streams and raw MPEG video,
+ * with WMV 7/8/9, VC-1 and MPEG-1/2 video decoded by libavcodec in software
+ * (VideoToolbox has none of them) and WMA audio by libavcodec.  Resident Evil
+ * Village's intro video comes to this core as ASF (the source resolver picked
+ * ".asf" for it and its handler, mfasfsrcsnk.dll, is absent).
+ * MADEIRA_WG_SOFT_VIDEO=0 restores the MP3 / WAV / MP4-only behaviour. */
+static int mav_soft_video_on(void)
 {
-    struct timespec ts;
-    clock_gettime( CLOCK_MONOTONIC, &ts );
-    return ts.tv_sec + ts.tv_nsec / 1e9;
+    const char *v = getenv( "MADEIRA_WG_SOFT_VIDEO" );
+    return !(v && v[0] == '0' && !v[1]);
 }
-
-static void mav_time_log( const char *fmt, ... ) __attribute__((format(printf, 1, 2)));
-static void mav_time_log( const char *fmt, ... )
-{
-    static int lines;
-    char line[256];
-    va_list args;
-
-    if (__atomic_add_fetch( &lines, 1, __ATOMIC_RELAXED ) > 400) return;
-    va_start( args, fmt );
-    vsnprintf( line, sizeof(line), fmt, args );
-    va_end( args );
-    dprintf( 2, "[wg-time] %s\n", line );
-}
-
-/* ---- MPEG-1/2 video on libavcodec ----
- * VideoToolbox decodes only H.264/HEVC here, and the movies of older visual
- * novels are MPEG-1 program streams (AI6WIN's .vsd files: 1024x768 MPEG-1, the
- * game opened one through DirectShow, got no picture and crashed on it).
- * libavcodec's mpeg1video/mpeg2video decoders are LGPL and cheap; this backend
- * gives their pictures to the core in the NV12 layout the backend contract
- * promises (the chroma planes are interleaved at map time).  Pictures come out
- * in presentation order with the packet's timestamps; a NULL packet drains
- * the decoder's held-back picture at the end of the stream. */
-struct mav_lavc_vdec
-{
-    AVCodecContext *ctx;
-    AVPacket *pkt;
-    uint8_t seqhdr[512];        /* the last sequence header seen (00 00 01 B3 ...), for after a seek */
-    uint32_t seqhdr_len;
-    int need_seqhdr;            /* flushed: the next packet gets seqhdr in front unless it has one */
-    int have_key;               /* a keyframe was output since open / the last flush */
-    int is_mpeg;                /* MPEG-1/2: the sequence-header handling above applies (not VP9) */
-};
-
-/* The sequence header at the start of a packet: from 00 00 01 B3 up to the next
- * GOP or picture start code. */
-static uint32_t mav_mpeg_seqhdr_len( const uint8_t *data, uint32_t size )
-{
-    uint32_t i;
-
-    if (size < 12 || data[0] || data[1] || data[2] != 1 || data[3] != 0xb3) return 0;
-    for (i = 4; i + 4 <= size; i++)
-        if (!data[i] && !data[i + 1] && data[i + 2] == 1 && (data[i + 3] == 0xb8 || data[i + 3] == 0x00))
-            return i;
-    return 0;
-}
-
-struct mav_lavc_pic
-{
-    AVFrame *frame;
-    uint8_t *uv;
-    uint32_t uv_stride;
-};
-
-static int mav_lavc_vsupports( int codec )
-{
-    return codec == MAV_BACKEND_MPEG1 || codec == MAV_BACKEND_MPEG2 || codec == MAV_BACKEND_VP9;
-}
-
-static enum AVCodecID mav_lavc_codec_id( int codec )
-{
-    switch (codec)
-    {
-    case MAV_BACKEND_MPEG1: return AV_CODEC_ID_MPEG1VIDEO;
-    case MAV_BACKEND_MPEG2: return AV_CODEC_ID_MPEG2VIDEO;
-    case MAV_BACKEND_VP9:   return AV_CODEC_ID_VP9;
-    default:                return AV_CODEC_ID_NONE;
-    }
-}
-
-static void mav_lavc_vclose( void *handle )
-{
-    struct mav_lavc_vdec *d = handle;
-
-    if (!d) return;
-    avcodec_free_context( &d->ctx );
-    av_packet_free( &d->pkt );
-    free( d );
-}
-
-static void *mav_lavc_vopen( int codec, const uint8_t *extradata, uint32_t extradata_size,
-                             uint32_t width, uint32_t height, char *why, size_t why_size )
-{
-    const AVCodec *c = avcodec_find_decoder( mav_lavc_codec_id( codec ) );
-    struct mav_lavc_vdec *d;
-    int mpeg = codec == MAV_BACKEND_MPEG1 || codec == MAV_BACKEND_MPEG2;
-
-    if (!c)
-    {
-        snprintf( why, why_size, "libavcodec has no %s decoder in this build",
-                  codec == MAV_BACKEND_MPEG1 ? "mpeg1video" : codec == MAV_BACKEND_MPEG2 ? "mpeg2video" : "vp9" );
-        return NULL;
-    }
-    if (!(d = calloc( 1, sizeof(*d) ))) return NULL;
-    if (!(d->ctx = avcodec_alloc_context3( c )) || !(d->pkt = av_packet_alloc()))
-    {
-        mav_lavc_vclose( d );
-        return NULL;
-    }
-    d->ctx->width = width;
-    d->ctx->height = height;
-    d->ctx->thread_count = 1;
-    d->is_mpeg = mpeg;
-    /* VP9 is decoded in software (no hardware path here, and this FFmpeg has no
-     * assembly): frame threads keep a 1080p30 movie in real time. */
-    if (!mpeg)
-    {
-        d->ctx->thread_count = 4;
-        d->ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
-    }
-    /* The container's sequence header: decoding can start at a GOP that does not
-     * repeat it (the analysis read past the first one, and a seek lands later). */
-    if (mpeg && extradata && extradata_size)
-    {
-        if (!(d->ctx->extradata = av_mallocz( extradata_size + AV_INPUT_BUFFER_PADDING_SIZE )))
-        {
-            mav_lavc_vclose( d );
-            return NULL;
-        }
-        memcpy( d->ctx->extradata, extradata, extradata_size );
-        d->ctx->extradata_size = extradata_size;
-        {
-            /* the sequence header is also what a flush puts back in front */
-            uint32_t n = mav_mpeg_seqhdr_len( extradata, extradata_size );
-            if (!n) n = extradata_size;
-            if (n <= sizeof(d->seqhdr))
-            {
-                memcpy( d->seqhdr, extradata, n );
-                d->seqhdr_len = n;
-            }
-        }
-    }
-    /* A picture whose references are missing (the stream entered mid-GOP) is
-     * not output: libavcodec would conceal it as a grey, blocky frame. */
-    d->ctx->flags &= ~AV_CODEC_FLAG_OUTPUT_CORRUPT;
-    d->need_seqhdr = mpeg;
-    if (avcodec_open2( d->ctx, c, NULL ) < 0)
-    {
-        snprintf( why, why_size, "%s decoder did not open", c->name );
-        mav_lavc_vclose( d );
-        return NULL;
-    }
-    return d;
-}
-
-static int mav_lavc_vdecode( void *handle, const uint8_t *data, uint32_t size, int64_t pts, int64_t duration,
-                             int keyframe, mav_vframe_emit emit, void *ctx )
-{
-    struct mav_lavc_vdec *d = handle;
-    int err, result = 0;
-
-    (void)keyframe;
-    if (data && size)
-    {
-        uint32_t hdr = d->is_mpeg ? mav_mpeg_seqhdr_len( data, size ) : 0, pre = 0;
-
-        if (hdr && hdr <= sizeof(d->seqhdr))
-        {
-            memcpy( d->seqhdr, data, hdr );
-            d->seqhdr_len = hdr;
-        }
-        if (d->need_seqhdr && !hdr) pre = d->seqhdr_len;
-        d->need_seqhdr = 0;
-        if (av_new_packet( d->pkt, pre + size ) < 0) return AVERROR(ENOMEM);
-        memcpy( d->pkt->data, d->seqhdr, pre );
-        memcpy( d->pkt->data + pre, data, size );
-        d->pkt->pts = pts == INT64_MIN ? AV_NOPTS_VALUE : pts;
-        d->pkt->duration = duration == INT64_MIN ? 0 : duration;
-        err = avcodec_send_packet( d->ctx, d->pkt );
-        av_packet_unref( d->pkt );
-    }
-    else err = avcodec_send_packet( d->ctx, NULL );   /* drain */
-    if (err < 0 && err != AVERROR_EOF && err != AVERROR(EAGAIN)) result = err;
-
-    for (;;)
-    {
-        struct mav_lavc_pic *pic;
-        AVFrame *frame = av_frame_alloc();
-        int64_t fpts;
-
-        if (!frame) return AVERROR(ENOMEM);
-        if (avcodec_receive_frame( d->ctx, frame ) < 0)
-        {
-            av_frame_free( &frame );
-            break;
-        }
-        if ((frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P)
-            || !(pic = calloc( 1, sizeof(*pic) )))
-        {
-            av_frame_free( &frame );   /* 4:2:2 / 4:4:4 MPEG-2 is not offered as NV12 */
-            continue;
-        }
-        /* nothing before the first keyframe, and no concealed (corrupt) picture */
-        if (frame->flags & AV_FRAME_FLAG_KEY) d->have_key = 1;
-        if (!d->have_key || (frame->flags & AV_FRAME_FLAG_CORRUPT) || frame->decode_error_flags)
-        {
-            av_frame_free( &frame );
-            free( pic );
-            continue;
-        }
-        pic->frame = frame;
-        fpts = frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : frame->pts;
-        emit( ctx, pic, fpts == AV_NOPTS_VALUE ? INT64_MIN : fpts, frame->duration > 0 ? frame->duration : INT64_MIN );
-    }
-    return result;
-}
-
-static int mav_lavc_vmap( void *handle, struct mav_vplanes *planes )
-{
-    struct mav_lavc_pic *pic = handle;
-    AVFrame *f = pic->frame;
-    uint32_t cw = (f->width + 1) / 2, ch = (f->height + 1) / 2, x, y;
-
-    if (!pic->uv)
-    {
-        pic->uv_stride = cw * 2;
-        if (!(pic->uv = malloc( (size_t)pic->uv_stride * ch ))) return -1;
-        for (y = 0; y < ch; y++)
-        {
-            const uint8_t *u = f->data[1] + (size_t)y * f->linesize[1], *v = f->data[2] + (size_t)y * f->linesize[2];
-            uint8_t *o = pic->uv + (size_t)y * pic->uv_stride;
-            for (x = 0; x < cw; x++) { o[2 * x] = u[x]; o[2 * x + 1] = v[x]; }
-        }
-    }
-    planes->y = f->data[0];
-    planes->y_stride = f->linesize[0];
-    planes->uv = pic->uv;
-    planes->uv_stride = pic->uv_stride;
-    planes->width = f->width;
-    planes->height = f->height;
-    planes->full_range = f->format == AV_PIX_FMT_YUVJ420P || f->color_range == AVCOL_RANGE_JPEG;
-    return 0;
-}
-
-static void mav_lavc_vunmap( void *handle ) { (void)handle; }
-
-static void mav_lavc_vrelease( void *handle )
-{
-    struct mav_lavc_pic *pic = handle;
-
-    if (!pic) return;
-    av_frame_free( &pic->frame );
-    free( pic->uv );
-    free( pic );
-}
-
-static void mav_lavc_vflush( void *handle )
-{
-    struct mav_lavc_vdec *d = handle;
-    avcodec_flush_buffers( d->ctx );
-    d->need_seqhdr = d->is_mpeg;
-    d->have_key = 0;
-}
-
-static const struct mav_video_backend mav_lavc_video_backend =
-{
-    "libavcodec", mav_lavc_vsupports, mav_lavc_vopen, mav_lavc_vdecode, mav_lavc_vmap,
-    mav_lavc_vunmap, mav_lavc_vrelease, mav_lavc_vflush, mav_lavc_vclose,
-};
 
 /* ---- the log: bounded, and deduplicated ---- */
 static pthread_mutex_t mav_log_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -645,8 +398,9 @@ struct mav_stream
     struct mav_output out;
 
     /* ---- video ---- */
-    void *vdec;
     const struct mav_video_backend *vb;   /* the backend vdec belongs to */
+    int vordered;               /* vb emits in presentation order: a picture is final at once */
+    void *vdec;
     struct mav_video_output vout;
     struct mav_vframe *reorder; /* sorted by pts */
     unsigned int reorder_count, reorder_cap;
@@ -695,17 +449,13 @@ struct mav_parser
     int output_compressed;
     uint64_t file_size;
     uint64_t pos;               /* next byte offset the AVIO callback reads */
-    uint64_t bytes_read;        /* through the read protocol, for the [wg-time] lines */
-    unsigned int read_requests;
-    double mark;                /* when the last connect or seek began (seconds) */
-    int first_picture_pending;  /* log the time to the first picture after mark */
 
     AVIOContext *avio;
     AVFormatContext *fmt;
     AVPacket *read_pkt;
     int is_mov;
-    int is_mpeg;                /* MPEG-1/2 program stream */
-    uint64_t base;              /* bytes of a wrapper header the demuxer never sees (VSD1) */
+    int video_container;        /* mov, or (soft-video) asf / mpeg / mpegvideo */
+    int64_t seek_preroll;       /* 100 ns: seek this much earlier, then trim (no keyframe index) */
     int ready;                  /* connected and streams exposed */
     int demux_eof;
     unsigned int read_errors_logged;
@@ -724,7 +474,7 @@ static int mav_avio_read( void *opaque, uint8_t *dest, int size )
     int result;
 
     if (size <= 0) return AVERROR(EINVAL);
-    if (p->file_size && p->base + p->pos >= p->file_size) return AVERROR_EOF;
+    if (p->file_size && p->pos >= p->file_size) return AVERROR_EOF;
     if (size > MAV_MAX_REQUEST) size = MAV_MAX_REQUEST;
 
     pthread_mutex_lock( &p->io_lock );
@@ -734,7 +484,7 @@ static int mav_avio_read( void *opaque, uint8_t *dest, int size )
         return AVERROR_EXIT;
     }
     p->req.dest = dest;
-    p->req.offset = p->base + p->pos;
+    p->req.offset = p->pos;
     p->req.size = size;
     p->req.done = 0;
     p->req.result = 0;
@@ -756,8 +506,6 @@ static int mav_avio_read( void *opaque, uint8_t *dest, int size )
     if (result > 0)
     {
         p->pos += result;
-        p->bytes_read += result;
-        p->read_requests++;
         return result;
     }
     return result ? AVERROR(EIO) : AVERROR_EOF;
@@ -772,7 +520,7 @@ static int64_t mav_avio_seek( void *opaque, int64_t offset, int whence )
     switch (whence)
     {
     case AVSEEK_SIZE:
-        return p->file_size ? (int64_t)(p->file_size - p->base) : AVERROR(ENOSYS);
+        return p->file_size ? (int64_t)p->file_size : AVERROR(ENOSYS);
     case SEEK_SET:
         target = offset;
         break;
@@ -781,7 +529,7 @@ static int64_t mav_avio_seek( void *opaque, int64_t offset, int whence )
         break;
     case SEEK_END:
         if (!p->file_size) return AVERROR(ENOSYS);
-        target = (int64_t)(p->file_size - p->base) + offset;
+        target = (int64_t)p->file_size + offset;
         break;
     default:
         return AVERROR(EINVAL);
@@ -918,8 +666,8 @@ static void mav_teardown( struct mav_parser *p )
         av_freep( &p->avio->buffer );
         avio_context_free( &p->avio );
     }
-    p->ready = p->is_mov = p->is_mpeg = p->demux_eof = 0;
-    p->base = 0;
+    p->ready = p->is_mov = p->video_container = p->demux_eof = 0;
+    p->seek_preroll = 0;
     p->read_errors_logged = 0;
     p->stop = -1;
 }
@@ -1064,6 +812,15 @@ static int mav_classify_audio( enum AVCodecID id, enum mav_codec_kind *kind, uin
     case AV_CODEC_ID_MP1: *layer = 1; break;
     case AV_CODEC_ID_MP2: *layer = 2; break;
     case AV_CODEC_ID_MP3: *layer = 3; break;
+    case AV_CODEC_ID_WMAV1:
+    case AV_CODEC_ID_WMAV2:
+    case AV_CODEC_ID_WMAPRO:
+    case AV_CODEC_ID_WMALOSSLESS:
+        /* soft-video: libavcodec, reported as S16 like MPEG audio */
+        if (!mav_soft_video_on()) return 0;
+        *kind = MAV_CODEC_WMA;
+        *native = MAV_FMT_S16;
+        return 1;
     case AV_CODEC_ID_AAC:
         /* decoded by the platform backend, to float */
         *kind = MAV_CODEC_AAC;
@@ -1128,6 +885,12 @@ static struct mav_stream *mav_stream_new( struct mav_parser *p, AVStream *st, en
     /* MP4 timestamps are already on the presentation timeline (edit lists
      * applied by the demuxer); an MP3/WAV stream starts at its own start. */
     s->origin = p->is_mov ? 0 : (st->start_time != AV_NOPTS_VALUE ? st->start_time : 0);
+    /* soft-video: an ASF / MPEG file with video keeps its streams on one
+     * timeline -- the file's start, not each stream's own (an MPEG program
+     * stream starts at its first SCR, and audio and video differ). */
+    if (p->video_container && !p->is_mov)
+        s->origin = p->fmt->start_time != AV_NOPTS_VALUE
+                    ? av_rescale_q( p->fmt->start_time, AV_TIME_BASE_Q, st->time_base ) : 0;
     s->last_dts = s->last_vpts = INT64_MIN;
     s->seek_target = -1;
     if (!(s->pkt = av_packet_alloc()))
@@ -1142,6 +905,11 @@ static struct mav_stream *mav_stream_new( struct mav_parser *p, AVStream *st, en
         s->info.duration = av_rescale_q( st->duration, st->time_base, (AVRational){ 1, 10000000 } );
     else if (p->fmt->duration != AV_NOPTS_VALUE && p->fmt->duration > 0)
         s->info.duration = (uint64_t)p->fmt->duration * 10;
+    /* soft-video: raw MPEG video's duration is guessed from a bitrate the
+     * file need not carry (2 s reported as 25 ms); unknown is better than
+     * wrong, since the PE side uses it as the stop position */
+    if (p->video_container && !p->is_mov && p->fmt->duration_estimation_method == AVFMT_DURATION_FROM_BITRATE)
+        s->info.duration = 0;
     return s;
 }
 
@@ -1235,66 +1003,261 @@ static int mav_open_audio( struct mav_parser *p, struct mav_stream *s, AVStream 
     return MAV_OK;
 }
 
-/* The first MPEG video sequence header in the first 256 KB of the stream, read
- * through the demuxer's own AVIO (and its position put back); 0 if none. */
-static uint32_t mav_mpeg_find_seqhdr( struct mav_parser *p, uint8_t *out, uint32_t out_size )
-{
-    const uint32_t window = 256 * 1024, step = 16 * 1024;
-    int64_t pos = avio_tell( p->fmt->pb );
-    uint32_t i, have = 0, scanned = 0, len = 0;
-    uint8_t *buf;
-    int got, found = 0;
 
-    if (pos < 0 || !(buf = av_malloc( window ))) return 0;
-    /* in small steps: the header is normally in the first few KB, and every
-     * byte comes through the game's own reader */
-    if (avio_seek( p->fmt->pb, 0, SEEK_SET ) >= 0)
+/***********************************************************************
+ *           soft-video: the core's own libavcodec video backend
+ *
+ * The same contract as the platform backends (wg_parser_backend_ios.h), so
+ * the reorder / emit / conversion path is shared; only `open` differs (the
+ * core opens it from the AVCodecParameters, which carry what WMV / VC-1 need:
+ * the codec tag and the BITMAPINFOHEADER's sequence header).  Pictures come
+ * out of libavcodec in presentation order (s->vordered), and a B-frame
+ * decoder holds the last one back until `drain`.
+ */
+struct mav_soft_dec
+{
+    AVCodecContext *ctx;
+    AVPacket *pkt;
+    AVFrame *frame;
+};
+
+struct mav_soft_pic
+{
+    AVFrame *frame;
+    uint8_t *uv;                /* the interleaved CbCr plane map() builds */
+};
+
+/* Hands every finished picture to `emit`; returns how many there were. */
+static unsigned int mav_soft_emit_ready( struct mav_soft_dec *d, mav_vframe_emit emit, void *ctx )
+{
+    unsigned int n = 0;
+
+    while (avcodec_receive_frame( d->ctx, d->frame ) == 0)
     {
-        while (!found && have < window && (got = avio_read( p->fmt->pb, buf + have, step )) > 0)
+        struct mav_soft_pic *pic = calloc( 1, sizeof(*pic) );
+        int64_t pts = d->frame->best_effort_timestamp;
+
+        if (!pic || !(pic->frame = av_frame_alloc()))
         {
-            have += got;
-            for (i = scanned; i + 4 <= have; i++)
-            {
-                uint32_t n;
-                if (buf[i] || buf[i + 1] || buf[i + 2] != 1 || buf[i + 3] != 0xb3) continue;
-                if (have - i < 600 && have < window) break;   /* read on: the header may be cut */
-                found = 1;
-                if ((n = mav_mpeg_seqhdr_len( buf + i, have - i )) && n <= out_size)
-                {
-                    memcpy( out, buf + i, n );
-                    len = n;
-                }
-                break;
-            }
-            if (!found) scanned = i;
+            free( pic );
+            av_frame_unref( d->frame );
+            continue;
+        }
+        av_frame_move_ref( pic->frame, d->frame );
+        emit( ctx, pic, pts != AV_NOPTS_VALUE ? pts : INT64_MIN,
+              pic->frame->duration > 0 ? pic->frame->duration : INT64_MIN );
+        n++;
+    }
+    return n;
+}
+
+static int mav_soft_decode( void *dec, const uint8_t *data, uint32_t size, int64_t pts, int64_t duration,
+                            int keyframe, mav_vframe_emit emit, void *ctx )
+{
+    struct mav_soft_dec *d = dec;
+    int err;
+
+    /* an empty packet would put the decoder into end-of-stream mode */
+    if (!data || !size) return 0;
+    /* not refcounted: avcodec_send_packet copies what it keeps */
+    d->pkt->data = (uint8_t *)data;
+    d->pkt->size = (int)size;
+    d->pkt->pts = pts != INT64_MIN ? pts : AV_NOPTS_VALUE;
+    d->pkt->dts = AV_NOPTS_VALUE;   /* the core passes presentation times only */
+    d->pkt->duration = duration != INT64_MIN ? duration : 0;
+    d->pkt->flags = keyframe ? AV_PKT_FLAG_KEY : 0;
+    /* EAGAIN: the decoder is full; take its pictures, then send again (a
+     * full decoder that gives none would loop, so that ends the attempt) */
+    while ((err = avcodec_send_packet( d->ctx, d->pkt )) == AVERROR(EAGAIN))
+        if (!mav_soft_emit_ready( d, emit, ctx )) break;
+    d->pkt->data = NULL;
+    d->pkt->size = 0;
+    mav_soft_emit_ready( d, emit, ctx );
+    return err < 0 && err != AVERROR(EAGAIN) && err != AVERROR_EOF ? err : 0;
+}
+
+static void mav_soft_drain( void *dec, mav_vframe_emit emit, void *ctx )
+{
+    struct mav_soft_dec *d = dec;
+
+    if (avcodec_send_packet( d->ctx, NULL ) >= 0) mav_soft_emit_ready( d, emit, ctx );
+}
+
+static int mav_soft_supports( int codec )
+{
+    (void)codec;
+    return 0;   /* opened by the core only (mav_open_soft_video) */
+}
+
+static void *mav_soft_open( int codec, const uint8_t *extradata, uint32_t extradata_size,
+                            uint32_t width, uint32_t height, char *why, size_t why_size )
+{
+    (void)codec; (void)extradata; (void)extradata_size; (void)width; (void)height;
+    snprintf( why, why_size, "opened by the core only" );
+    return NULL;
+}
+
+/* 4:2:0 planar (and 4:2:2, every other chroma row) to the NV12 planes the
+ * core converts from.  Other layouts are refused (the picture is dropped). */
+static int mav_soft_map( void *frame, struct mav_vplanes *planes )
+{
+    struct mav_soft_pic *pic = frame;
+    const AVFrame *f = pic->frame;
+    uint32_t cw = (f->width + 1) / 2, ch = (f->height + 1) / 2, x, y, step;
+
+    if (f->width <= 0 || f->height <= 0 || f->linesize[0] <= 0) return -1;
+    planes->y = f->data[0];
+    planes->y_stride = f->linesize[0];
+    planes->width = f->width;
+    planes->height = f->height;
+    planes->full_range = f->color_range == AVCOL_RANGE_JPEG
+                         || f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_YUVJ422P;
+    switch (f->format)
+    {
+    case AV_PIX_FMT_NV12:
+        if (f->linesize[1] <= 0) return -1;
+        planes->uv = f->data[1];
+        planes->uv_stride = f->linesize[1];
+        return 0;
+    case AV_PIX_FMT_YUV420P:
+    case AV_PIX_FMT_YUVJ420P:
+    case AV_PIX_FMT_YUVA420P:
+        step = 1;
+        break;
+    case AV_PIX_FMT_YUV422P:
+    case AV_PIX_FMT_YUVJ422P:
+        step = 2;
+        break;
+    default:
+        return -1;
+    }
+    if (f->linesize[1] <= 0 || f->linesize[2] <= 0) return -1;
+    if (!pic->uv && !(pic->uv = malloc( (size_t)cw * 2 * ch ))) return -1;
+    for (y = 0; y < ch; y++)
+    {
+        const uint8_t *u = f->data[1] + (size_t)f->linesize[1] * y * step;
+        const uint8_t *v = f->data[2] + (size_t)f->linesize[2] * y * step;
+        uint8_t *dst = pic->uv + (size_t)cw * 2 * y;
+        for (x = 0; x < cw; x++)
+        {
+            dst[2 * x] = u[x];
+            dst[2 * x + 1] = v[x];
         }
     }
-    avio_seek( p->fmt->pb, pos, SEEK_SET );
-    av_free( buf );
-    return len;
+    planes->uv = pic->uv;
+    planes->uv_stride = cw * 2;
+    return 0;
+}
+
+static void mav_soft_unmap( void *frame )
+{
+    (void)frame;
+}
+
+static void mav_soft_release( void *frame )
+{
+    struct mav_soft_pic *pic = frame;
+
+    if (!pic) return;
+    av_frame_free( &pic->frame );
+    free( pic->uv );
+    free( pic );
+}
+
+static void mav_soft_flush( void *dec )
+{
+    struct mav_soft_dec *d = dec;
+    avcodec_flush_buffers( d->ctx );
+}
+
+static void mav_soft_close( void *dec )
+{
+    struct mav_soft_dec *d = dec;
+
+    if (!d) return;
+    avcodec_free_context( &d->ctx );
+    av_packet_free( &d->pkt );
+    av_frame_free( &d->frame );
+    free( d );
+}
+
+static const struct mav_video_backend mav_soft_video_backend =
+{
+    "libavcodec", mav_soft_supports, mav_soft_open, mav_soft_decode, mav_soft_map, mav_soft_unmap,
+    mav_soft_release, mav_soft_flush, mav_soft_close, mav_soft_drain,
+};
+
+/* Returns MAV_OK, MAV_E_UNSUPPORTED with *why set, or MAV_E_NOMEM. */
+static int mav_open_soft_video( struct mav_stream *s, AVStream *st, char *why, size_t why_size )
+{
+    const AVCodec *codec = avcodec_find_decoder( st->codecpar->codec_id );
+    struct mav_soft_dec *d;
+
+    if (!codec)
+    {
+        snprintf( why, why_size, "no decoder in this build" );
+        return MAV_E_UNSUPPORTED;
+    }
+    if (!(d = calloc( 1, sizeof(*d) ))) return MAV_E_NOMEM;
+    if (!(d->ctx = avcodec_alloc_context3( codec )) || !(d->pkt = av_packet_alloc()) || !(d->frame = av_frame_alloc()))
+    {
+        mav_soft_close( d );
+        return MAV_E_NOMEM;
+    }
+    d->ctx->opaque = MAV_DECODER_MARKER;
+    if (avcodec_parameters_to_context( d->ctx, st->codecpar ) < 0)
+    {
+        mav_soft_close( d );
+        snprintf( why, why_size, "codec parameters rejected" );
+        return MAV_E_UNSUPPORTED;
+    }
+    d->ctx->pkt_timebase = st->time_base;
+    /* slice threads only: no extra pictures held back (frame threads would
+     * delay output by a picture per thread) */
+    d->ctx->thread_type = FF_THREAD_SLICE;
+    d->ctx->thread_count = 0;
+    if (avcodec_open2( d->ctx, codec, NULL ) < 0)
+    {
+        mav_soft_close( d );
+        snprintf( why, why_size, "decoder did not open" );
+        return MAV_E_UNSUPPORTED;
+    }
+    s->vdec = d;
+    s->vb = &mav_soft_video_backend;
+    s->vordered = 1;
+    return MAV_OK;
 }
 
 static int mav_open_video( struct mav_parser *p, struct mav_stream *s, AVStream *st, char *why, size_t why_size )
 {
     const AVCodecParameters *par = st->codecpar;
     AVRational fps = st->avg_frame_rate;
-    int codec;
+    int codec = 0, status;
 
+    (void)p;
     switch (par->codec_id)
     {
     case AV_CODEC_ID_H264: codec = MAV_BACKEND_H264; s->info.kind = MAV_CODEC_H264; break;
     case AV_CODEC_ID_HEVC: codec = MAV_BACKEND_HEVC; s->info.kind = MAV_CODEC_HEVC; break;
-    case AV_CODEC_ID_MPEG1VIDEO: codec = MAV_BACKEND_MPEG1; s->info.kind = MAV_CODEC_MPEG1; break;
-    case AV_CODEC_ID_MPEG2VIDEO: codec = MAV_BACKEND_MPEG2; s->info.kind = MAV_CODEC_MPEG2; break;
-    case AV_CODEC_ID_VP9: codec = MAV_BACKEND_VP9; s->info.kind = MAV_CODEC_VP9; break;
+    case AV_CODEC_ID_WMV1:
+    case AV_CODEC_ID_WMV2:
+    case AV_CODEC_ID_WMV3:
+    case AV_CODEC_ID_VC1:
+    case AV_CODEC_ID_MPEG1VIDEO:
+    case AV_CODEC_ID_MPEG2VIDEO:
+        if (!mav_soft_video_on())
+        {
+            snprintf( why, why_size, "software video decoding disabled by MADEIRA_WG_SOFT_VIDEO=0" );
+            return MAV_E_UNSUPPORTED;
+        }
+        s->info.kind = MAV_CODEC_SOFT_VIDEO;
+        break;
     default:
         snprintf( why, why_size, "no decoder for it in this port" );
         return MAV_E_UNSUPPORTED;
     }
     snprintf( s->info.codec, sizeof(s->info.codec), "%s", avcodec_get_name( par->codec_id ) );
-    /* MPEG-1/2 video: libavcodec's own decoder; H.264/HEVC: the platform's */
-    s->vb = mav_lavc_video_backend.supports( codec ) ? &mav_lavc_video_backend : mav_vbackend;
-    if (!s->vb || !s->vb->supports( codec ))
+    if (codec && (!mav_vbackend || !mav_vbackend->supports( codec )))
     {
         snprintf( why, why_size, "no video decoder backend for it" );
         return MAV_E_UNSUPPORTED;
@@ -1304,18 +1267,17 @@ static int mav_open_video( struct mav_parser *p, struct mav_stream *s, AVStream 
         snprintf( why, why_size, "unusable picture size %dx%d", par->width, par->height );
         return MAV_E_UNSUPPORTED;
     }
-    if (par->extradata_size || (codec != MAV_BACKEND_MPEG1 && codec != MAV_BACKEND_MPEG2))
-        s->vdec = s->vb->open( codec, par->extradata, par->extradata_size, par->width, par->height, why, why_size );
+    if (!codec)
+    {
+        if ((status = mav_open_soft_video( s, st, why, why_size ))) return status;
+    }
     else
     {
-        /* MPEG-1/2 in a program stream has no codec data; the decoder gets the
-         * stream's first sequence header, so a stream entered without one (a
-         * seek, or packets the analysis consumed) still decodes. */
-        uint8_t hdr[512];
-        uint32_t len = mav_mpeg_find_seqhdr( p, hdr, sizeof(hdr) );
-        s->vdec = s->vb->open( codec, len ? hdr : NULL, len, par->width, par->height, why, why_size );
+        if (!(s->vdec = mav_vbackend->open( codec, par->extradata, par->extradata_size, par->width, par->height,
+                                            why, why_size )))
+            return MAV_E_UNSUPPORTED;
+        s->vb = mav_vbackend;
     }
-    if (!s->vdec) return MAV_E_UNSUPPORTED;
     snprintf( s->info.backend, sizeof(s->info.backend), "%s", s->vb->name );
 
     if (fps.num <= 0 || fps.den <= 0) fps = st->r_frame_rate;
@@ -1357,7 +1319,7 @@ static int mav_connect_locked( struct mav_parser *p )
     uint8_t *avio_buf;
     char why[160];
     unsigned int i;
-    int err, status, is_mp3;
+    int err, status, is_mp3, is_soft, min_score;
 
     if (!(avio_buf = av_malloc( MAV_AVIO_BUFFER ))) return MAV_E_NOMEM;
     if (!(p->avio = avio_alloc_context( avio_buf, MAV_AVIO_BUFFER, 0, p, mav_avio_read, NULL, mav_avio_seek )))
@@ -1365,51 +1327,72 @@ static int mav_connect_locked( struct mav_parser *p )
         av_free( avio_buf );
         return MAV_E_NOMEM;
     }
-    /* A VSD1 file (AI6WIN visual novels' movies) is an 8-byte header -- "VSD1",
-     * then a little-endian offset -- and something the game reads itself, then
-     * an ordinary MPEG program stream at 8 + offset: the demuxer starts there. */
-    {
-        uint8_t hdr[8];
-        if (mav_avio_read( p, hdr, sizeof(hdr) ) == sizeof(hdr) && !memcmp( hdr, "VSD1", 4 ))
-        {
-            uint64_t skip = 8 + (uint64_t)AV_RL32( hdr + 4 );
-            if (!p->file_size || skip < p->file_size)
-            {
-                p->base = skip;
-                mav_log( "VSD1 wrapper: the MPEG stream starts at byte %llu", (unsigned long long)skip );
-            }
-        }
-        p->pos = 0;
-    }
     if (!(p->fmt = avformat_alloc_context())) return MAV_E_NOMEM;
     p->fmt->pb = p->avio;
     p->fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
     p->fmt->probesize = MAV_PROBESIZE;
+    /* soft-video off: only the demuxers this core had before compete, so
+     * detection is exactly as it was (freed with the context) */
+    if (!mav_soft_video_on() && !(p->fmt->format_whitelist = av_strdup( "mp3,wav,mov" ))) return MAV_E_NOMEM;
 
     if ((err = avformat_open_input( &p->fmt, NULL, NULL, NULL )) < 0)
     {
         /* avformat_open_input freed the context (not our AVIO) */
         p->fmt = NULL;
+        /* wg-head (LOG ONLY): log avformat's error and the stream's first 16
+         * bytes (Resident Evil Village's intro video, 0.2.53).  Usually served
+         * from the probe data still in the AVIO buffer; MADEIRA_WG_HEAD_LOG=0 skips it. */
+        if (err != AVERROR_EXIT && err != AVERROR(EIO))
+        {
+            const char *off = getenv( "MADEIRA_WG_HEAD_LOG" );
+            if (!(off && off[0] == '0' && !off[1]) && avio_seek( p->avio, 0, SEEK_SET ) == 0)
+            {
+                unsigned char head[16];
+                char hex[16 * 3 + 1], txt[17];
+                int n = avio_read( p->avio, head, sizeof(head) ), k;
+                for (k = 0; k < n && k < 16; k++)
+                {
+                    snprintf( hex + 3 * k, 4, "%02x ", head[k] );
+                    txt[k] = head[k] >= 0x20 && head[k] < 0x7f ? (char)head[k] : '.';
+                }
+                hex[n > 0 ? 3 * k : 0] = 0; txt[n > 0 ? k : 0] = 0;
+                mav_log( "open failed (avformat error %d): size %llu, first %d bytes: %s|%s|",
+                         err, (unsigned long long)p->file_size, n, hex, txt );
+            }
+        }
         return mav_refuse( p, err == AVERROR_EXIT || err == AVERROR(EIO) ? MAV_E_IO : MAV_E_UNSUPPORTED,
                            "no enabled demuxer recognised the stream" );
     }
     name = p->fmt->iformat->name;
     is_mp3 = !strcmp( name, "mp3" );
     p->is_mov = !strcmp( name, MAV_MOV_NAME );
-    p->is_mpeg = !strcmp( name, "mpeg" );
-    if (!is_mp3 && strcmp( name, "wav" ) && !((p->is_mov || p->is_mpeg) && mav_video_allowed))
-        return mav_refuse( p, MAV_E_UNSUPPORTED, p->is_mov || p->is_mpeg ? "container disabled by MADEIRA_WG_VIDEO=0"
-                                                                          : "container not in the allowlist" );
-    if (p->fmt->probe_score < (p->is_mov ? MAV_MIN_MOV_PROBE_SCORE : MAV_MIN_PROBE_SCORE))
+    /* soft-video containers (see mav_soft_video_on) */
+    is_soft = !strcmp( name, "asf" ) || !strcmp( name, "mpeg" ) || !strcmp( name, "mpegvideo" );
+    p->video_container = p->is_mov || is_soft;
+    /* An MPEG program stream / raw MPEG video has no keyframe index: its
+     * seek lands on any picture, and the decoder then skips to the next
+     * I-picture, up to a GOP (DVD: 18 pictures) late.  Seek a second early
+     * instead; the seek target trims what comes before. */
+    p->seek_preroll = !strcmp( name, "mpeg" ) || !strcmp( name, "mpegvideo" ) ? 10000000 : 0;
+    if (is_soft && !(mav_video_allowed && mav_soft_video_on()))
+        return mav_refuse( p, MAV_E_UNSUPPORTED, mav_video_allowed ? "container disabled by MADEIRA_WG_SOFT_VIDEO=0"
+                                                                   : "container disabled by MADEIRA_WG_VIDEO=0" );
+    if (!is_mp3 && strcmp( name, "wav" ) && !(p->is_mov && mav_video_allowed) && !is_soft)
+        return mav_refuse( p, MAV_E_UNSUPPORTED, p->is_mov ? "container disabled by MADEIRA_WG_VIDEO=0"
+                                                            : "container not in the allowlist" );
+    /* the video containers need a confident probe: their demuxers are not
+     * as strict as mp3 / wav about what they accept */
+    min_score = !strcmp( name, "mpeg" ) ? MAV_MIN_MPEGPS_PROBE_SCORE
+                : p->video_container ? MAV_MIN_MOV_PROBE_SCORE : MAV_MIN_PROBE_SCORE;
+    if (p->fmt->probe_score < min_score)
     {
-        snprintf( why, sizeof(why), "probe score %d below %d", p->fmt->probe_score,
-                  p->is_mov ? MAV_MIN_MOV_PROBE_SCORE : MAV_MIN_PROBE_SCORE );
+        snprintf( why, sizeof(why), "probe score %d below %d", p->fmt->probe_score, min_score );
         return mav_refuse( p, MAV_E_UNSUPPORTED, why );
     }
     /* The mp3 demuxer only ever carries MPEG audio and an MP4 only compressed
      * streams: a compressed-output parser is refused before the stream
      * analysis reads anything more. */
-    if (p->output_compressed && (is_mp3 || p->is_mov || p->is_mpeg))
+    if (p->output_compressed && (is_mp3 || p->video_container))
         return mav_refuse( p, MAV_E_UNSUPPORTED,
                            "compressed output requested and no decoder filter exists; "
                            "the decoding splitter is tried next" );
@@ -1419,7 +1402,7 @@ static int mav_connect_locked( struct mav_parser *p )
     for (i = 0; i < p->fmt->nb_streams; i++)
     {
         enum AVMediaType type = p->fmt->streams[i]->codecpar->codec_type;
-        if (type != AVMEDIA_TYPE_AUDIO && !((p->is_mov || p->is_mpeg) && type == AVMEDIA_TYPE_VIDEO))
+        if (type != AVMEDIA_TYPE_AUDIO && !(p->video_container && type == AVMEDIA_TYPE_VIDEO))
             p->fmt->streams[i]->discard = AVDISCARD_ALL;
     }
 
@@ -1434,12 +1417,12 @@ static int mav_connect_locked( struct mav_parser *p )
         if (s->disposition & AV_DISPOSITION_ATTACHED_PIC) continue;
         if (s->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
         {
-            if (!p->is_mov && !p->is_mpeg) return mav_refuse( p, MAV_E_UNSUPPORTED, "the file has a video stream" );
+            if (!p->video_container) return mav_refuse( p, MAV_E_UNSUPPORTED, "the file has a video stream" );
             if (!vst) vst = s;
         }
         if (s->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && !ast) ast = s;
     }
-    if (!vst && !ast) return mav_refuse( p, MAV_E_UNSUPPORTED, p->is_mov || p->is_mpeg ? "no audio or video stream" : "no audio stream" );
+    if (!vst && !ast) return mav_refuse( p, MAV_E_UNSUPPORTED, p->video_container ? "no audio or video stream" : "no audio stream" );
 
     if (!(p->read_pkt = av_packet_alloc())) return MAV_E_NOMEM;
 
@@ -1532,8 +1515,6 @@ static int mav_connect( struct mav_parser *p, uint64_t file_size )
     }
     p->file_size = file_size;
     p->pos = 0;
-    p->bytes_read = p->read_requests = 0;
-    p->mark = mav_now();
     mav_set_connected( p, 1 );
     if ((status = mav_connect_locked( p )))
     {
@@ -1541,10 +1522,6 @@ static int mav_connect( struct mav_parser *p, uint64_t file_size )
         /* like wg_parser.c: a failed connect ends the read protocol */
         mav_set_connected( p, 0 );
     }
-    mav_time_log( "connect %s compressed_out=%d: %.1f ms, %llu KB in %u reads (file %llu KB)",
-                  status ? "refused" : "ok", p->output_compressed, (mav_now() - p->mark) * 1000.0,
-                  (unsigned long long)(p->bytes_read >> 10), p->read_requests, (unsigned long long)(file_size >> 10) );
-    if (!status) p->first_picture_pending = 1;
     pthread_mutex_unlock( &p->lock );
     return status;
 }
@@ -2284,12 +2261,6 @@ static int mav_video_emit( struct mav_parser *p, struct mav_stream *s, struct ma
     s->cur.delta = 0;
     s->discontinuity = 0;
     s->has_buffer = 1;
-    if (p->first_picture_pending)
-    {
-        p->first_picture_pending = 0;
-        mav_time_log( "first picture (pts %lld ms) %.1f ms after the connect/seek", (long long)(pts / 10000),
-                      (mav_now() - p->mark) * 1000.0 );
-    }
     return 1;
 }
 
@@ -2303,7 +2274,7 @@ static int mav_video_next( struct mav_parser *p, struct mav_stream *s )
         /* A picture is final once no later packet can present before it:
          * later packets decode at or after the last decode time, and a
          * picture never presents before it decodes. */
-        if (s->reorder_count && (s->draining || s->reorder_count > MAV_REORDER_MAX
+        if (s->reorder_count && (s->draining || s->vordered || s->reorder_count > MAV_REORDER_MAX
                                  || (s->last_dts != INT64_MIN && s->reorder[0].pts <= s->last_dts)))
         {
             struct mav_vframe f = s->reorder[0];
@@ -2319,9 +2290,8 @@ static int mav_video_next( struct mav_parser *p, struct mav_stream *s )
         }
         if (!mav_next_packet( p, s, s->pkt ))
         {
-            /* libavcodec holds the last picture back until it is drained */
-            if (s->vb == &mav_lavc_video_backend)
-                s->vb->decode( s->vdec, NULL, 0, INT64_MIN, INT64_MIN, 0, mav_vframe_emit_cb, s );
+            /* soft-video: the pictures a B-frame decoder still holds */
+            if (s->vb->drain) s->vb->drain( s->vdec, mav_vframe_emit_cb, s );
             s->draining = 1;
             continue;
         }
@@ -2442,36 +2412,15 @@ static int mav_seek( struct mav_parser *p, unsigned int stream, int set_start, u
         /* Seek on the video stream, so the demuxer lands on a keyframe. */
         for (i = 0; i < p->stream_count; i++)
             if (!ref || p->streams[i]->type == MAV_STREAM_VIDEO) ref = p->streams[i];
-        ts = av_rescale_q( target, (AVRational){ 1, 10000000 }, ref->time_base ) + ref->origin;
+        ts = av_rescale_q( target > p->seek_preroll ? target - p->seek_preroll : 0,
+                           (AVRational){ 1, 10000000 }, ref->time_base ) + ref->origin;
 
         /* A failed read (a NULL push) latches in the AVIOContext; a seek is
          * the PE side's way to start over, so it must not stay failed. */
         p->avio->error = 0;
         p->avio->eof_reached = 0;
-        double t0 = mav_now();
-        uint64_t b0 = p->bytes_read;
-
-        if (p->is_mpeg && target <= 10000000)
-        {
-            /* An MPEG program stream has no index: avformat_seek_file searches by
-             * timestamp and lands after the first GOP, whose sequence header the
-             * decoder needs.  The start is byte 0 (of the stream, after any wrapper). */
-            err = avio_seek( p->fmt->pb, 0, SEEK_SET ) < 0 ? AVERROR(EIO) : 0;
-            if (!err) avformat_flush( p->fmt );
-        }
-        else
-        {
-            /* An MPEG stream has no keyframe index: start a second (more than a
-             * GOP) early; the decoder waits for a keyframe and seek_target drops
-             * the pictures before the target, so the first one shown is exact. */
-            if (p->is_mpeg) ts -= av_rescale_q( 10000000, (AVRational){ 1, 10000000 }, ref->time_base );
-            err = avformat_seek_file( p->fmt, ref->av_index, INT64_MIN, ts, ts, 0 );
-            if (err < 0) err = av_seek_frame( p->fmt, ref->av_index, ts, AVSEEK_FLAG_BACKWARD );
-        }
-        mav_time_log( "seek to %llu ms: %.1f ms, %llu KB read", (unsigned long long)(start / 10000),
-                      (mav_now() - t0) * 1000.0, (unsigned long long)((p->bytes_read - b0) >> 10) );
-        p->mark = t0;
-        p->first_picture_pending = 1;
+        err = avformat_seek_file( p->fmt, ref->av_index, INT64_MIN, ts, ts, 0 );
+        if (err < 0) err = av_seek_frame( p->fmt, ref->av_index, ts, AVSEEK_FLAG_BACKWARD );
         if (err < 0)
         {
             mav_log( "seek to %llums failed (%d)", (unsigned long long)(start / 10000), err );

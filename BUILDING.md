@@ -29,6 +29,12 @@ cd Madeira
 ./tools/build-ipa.sh
 ```
 
+The rpmalloc commit that FEX pins is fetched from a copy kept on
+`camhoc/Madeira` (branch `fix/rpmalloc-madeira-0.2.180`), because no branch of
+`willfaust/rpmalloc` contains it. `tools/build-ipa.sh` sets this up. If you run
+`git clone --recurse-submodules` yourself and the rpmalloc fetch fails, run
+`. tools/build/rpmalloc-mirror.sh` and then `git submodule update --init --recursive`.
+
 The output is:
 
 ```text
@@ -52,12 +58,6 @@ GitHub Actions runs once for each PR update, on every push to main, and on manua
 requests. Documentation changes also start a run. A newer run cancels an older
 run for the same PR or branch. Build copies under `codex/pr-build-*` also run on
 push, so a PR head with merge conflicts can still produce an IPA.
-
-The jobs run on the runner named by the repository variable `MADEIRA_RUNNER`
-(Settings › Secrets and variables › Actions › Variables); without it they use
-GitHub's hosted `macos-26` image, and `tools/build/ci-select-xcode.sh` selects
-Xcode 27 there (`MADEIRA_XCODE` names a specific Xcode app). Branches under
-`claude/` also build on push.
 
 CI can reuse a completed IPA when the checked-out Git tree, runner platform,
 Xcode/SDK/compiler identity, runner image and build flags match. The Git tree

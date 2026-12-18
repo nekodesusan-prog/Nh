@@ -48,7 +48,9 @@
       "tools/build/build-runtime-component.sh",
       "tools/check-wine-media-dlls.py",
       "build/wineios-drv/**",
-      "build/tftrace/*.c"
+      "build/tftrace/*.c",
+      "build/wine-base/**",
+      "tools/build/apply-wine-base.sh"
     ],
     "outputs": [
       "arm64ec-windows/*",
@@ -70,6 +72,7 @@
       "aarch64-windows/wow64.dll",
       "aarch64-windows/wow64win.dll",
       "aarch64-windows/xtajit.dll",
+      "aarch64-windows/d3dcompiler_47.dll",
       "vulkan/arm64ec-windows/winevulkan.dll",
       "vulkan/arm64ec-windows/vulkan-1.dll",
       "compat/love/lua51.dll",

@@ -19,7 +19,10 @@ brew install cmake ninja meson pkg-config autoconf automake libtool bison flex s
 export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$PATH"
 
 log "Checking out submodules"
+# shellcheck source=build/rpmalloc-mirror.sh
+. "$ROOT/tools/build/rpmalloc-mirror.sh"
 git -C "$ROOT" submodule update --init --recursive
+"$ROOT/tools/build/apply-wine-base.sh"
 
 log "Validating bundled Wine prefix"
 bash "$ROOT/tools/check-prefix-template.sh" "$ROOT/app/Madeira/prefix-template.tar.gz"

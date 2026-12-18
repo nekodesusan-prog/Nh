@@ -13,7 +13,7 @@ import QuartzCore
 /// MAX and RAW, where the game is meant to run above 60, and for the 40 cap,
 /// whose 25ms spacing needs the 120Hz grid (at 60Hz it would land on 33.3ms).
 ///
-/// Opt-in `env.MADEIRA_PROMOTE = 1` (Settings > Display > Hold the display
+/// Opt-in `env.MADEIRA_PROMOTE = 1` (Settings > Display and Graphics > Hold the display
 /// at its maximum rate) also arms it in the 60 cap. The panel rate is the
 /// grid a present snaps to: the 60 cap is a minimum spacing between
 /// presentations (afterMinimumDuration), and a drawable becomes visible at
@@ -169,8 +169,8 @@ final class ProMotionIntent {
 
     private func kick() {
         if kickLayer == nil {
-            guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
-                .flatMap({ $0.windows }).first(where: { $0.isKeyWindow }) ?? UIApplication.shared.connectedScenes
+            guard let window = UIApplication.shared.phoneScenes.compactMap({ $0 as? UIWindowScene })
+                .flatMap({ $0.windows }).first(where: { $0.isKeyWindow }) ?? UIApplication.shared.phoneScenes
                 .compactMap({ $0 as? UIWindowScene }).flatMap({ $0.windows }).first else { return }
             let l = CALayer()
             l.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -281,6 +281,10 @@ struct FPSOverlay: View {
     /// ml606: live phys_footprint in MB, refreshed on the 250ms display tick.
     @State private var memMB: Int = 0
     @State private var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
+    /// iOS sent a memory warning (UIApplication.didReceiveMemoryWarningNotification) in the last
+    /// 10 s: memoryWarningUntil is when it stops counting, checked on the 250ms display tick.
+    @State private var memoryWarning = false
+    @State private var memoryWarningUntil: CFAbsoluteTime = 0
 
     /// iOS jetsams this app at EXACTLY 4096MB of phys_footprint (memory:
     /// "Jetsam = EXACTLY 4096MB"). task_info(TASK_VM_INFO) reports the very
@@ -321,6 +325,7 @@ struct FPSOverlay: View {
                     capturePill
                     ecoPill
                     fencePill
+                    memoryPill
                     thermalPill
                 }
                 .font(.system(.caption, design: .monospaced))
@@ -353,6 +358,7 @@ struct FPSOverlay: View {
                     capturePill
                     ecoPill
                     fencePill
+                    memoryPill
                     thermalPill
                 }
                 .font(.system(.caption, design: .monospaced))
@@ -362,13 +368,17 @@ struct FPSOverlay: View {
                 .cornerRadius(6)
             } else {
                 Circle()
-                    .fill(Color.black.opacity(0.3))
+                    .fill(memoryLowNow ? Color.orange : Color.black.opacity(0.3))
                     .frame(width: 12, height: 12)
             }
         }
         .onTapGesture { visible.toggle() }
         .onAppear { startTimers() }
         .onDisappear { stopTimers() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            memoryWarningUntil = CFAbsoluteTimeGetCurrent() + 10
+            memoryWarning = true
+        }
     }
 
     /// Pacing pill, cycles 60 → MAX(n) → RAW → 30 → 40 → 60. Shared by the wide
@@ -484,6 +494,29 @@ struct FPSOverlay: View {
         }
     }
 
+    /// The jetsam warning: iOS ends Madeira at 4096 MB and sends a memory warning before that
+    /// (in the logs at about 670 to 820 MB left). True from 384 MB of headroom (memColor's
+    /// orange and red tiers) and for 10 s after an iOS memory warning. The collapsed dot
+    /// turns orange too, so the warning shows when the readout is hidden.
+    private var memoryLowNow: Bool { Self.lowMemPillEnabled && (memoryWarning || (memMB > 0 && Self.jetsamLimitMB - memMB <= 384)) }
+
+    /// Off with `env.MADEIRA_LOW_MEM_PILL = 0`.
+    private static var lowMemPillEnabled: Bool { SteamSignIn.flag("MADEIRA_LOW_MEM_PILL", default: true) }
+
+    @ViewBuilder
+    private var memoryPill: some View {
+        if memoryLowNow {
+            let critical = memMB > 0 && Self.jetsamLimitMB - memMB <= 128
+            Text(critical ? "MEM!" : "LOW MEM")
+                .foregroundColor(.white)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(critical ? Color.red : Color.orange)
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(critical ? Color.red : Color.orange, lineWidth: 1))
+                .accessibilityLabel("Memory is low. iOS may close Madeira.")
+        }
+    }
+
     private func pillLabel(for mode: Int32) -> String {
         switch mode {
         case 1: return "60"
@@ -539,6 +572,7 @@ struct FPSOverlay: View {
             // task_info per 250ms and no additional SwiftUI invalidation.
             memMB = readFootprintMB()
             thermalState = ProcessInfo.processInfo.thermalState
+            if memoryWarning && CFAbsoluteTimeGetCurrent() > memoryWarningUntil { memoryWarning = false }
         }
     }
 
