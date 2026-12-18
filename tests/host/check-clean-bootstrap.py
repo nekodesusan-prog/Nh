@@ -52,6 +52,12 @@ ar() { touch "$2"; }
         assert trace.read_text().splitlines() == ['atom', 'new_server_source']
         assert app.read_bytes() == b'previous base'
         print('PASS: protocol-sensitive builds preserve the old app archive and compile a fresh base')
+    elif 'BASE_STAMP_FILE' in server:
+        # ml-er1: the app's copy is never used as a base, so a missing base is rebuilt.
+        assert trace.read_text().splitlines() == ['atom', 'new_server_source']
+        assert app.read_bytes() == b'previous base'
+        trace.unlink()
+        print('PASS: the app archive is never reused as a base; the base is rebuilt from source')
     else:
         assert (obj / 'libwineserver.a').read_bytes() == app.read_bytes()
         print('PASS: the existing app archive remains a valid incremental source')
