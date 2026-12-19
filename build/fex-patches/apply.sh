@@ -33,6 +33,23 @@ case "${1:-}" in
 esac
 fexhash() { git -C "$F" rev-parse --short HEAD 2>/dev/null || echo unknown; }
 fail() { echo "fex-patches: $1 (FEX $(fexhash))" >&2; exit 1; }
+# Steam accounts 2 snapshot: its FEX tree is FEX a43e0b9 with these patches applied plus a local log-label
+# change (madeira-bcd/madeira-cmp) that some patches' context already assumes, so they cannot be applied one
+# by one onto the public commit. snapshot/*.patch is the snapshot's exact FEX tree against a43e0b9; on a clean
+# a43e0b9 checkout it goes in first, after which every patch below verifies as applied.
+base="$R/build/fex-patches/snapshot/fex-a43e0b9-steam-accounts-2.patch"
+if [ -f "$base" ]; then
+    if [ "$mode" = revert ]; then
+        if git -C "$F" apply --reverse --check "$base" 2>/dev/null; then
+            git -C "$F" apply --reverse "$base"
+            echo "fex-patches: reverted the snapshot base"
+            exit 0
+        fi
+    elif [ "$mode" = apply ] && git -C "$F" apply --check "$base" 2>/dev/null; then
+        git -C "$F" apply "$base"
+        echo "fex-patches: applied the snapshot base ($(basename "$base"))"
+    fi
+fi
 if [ "$mode" = revert ]; then
     for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
         p="${patches[$i]}"
