@@ -27,6 +27,13 @@ for arch in arm64ec aarch64; do
     B="$R/dxmt/build-$arch"
     X="$W/dxmt-$arch.ini"
     sed "s|@GLOBAL_SOURCE_ROOT@|$R|g" "$R/dxmt/build-$arch-win.txt" > "$X"
+    # Wine 11.22 moved the ARM64EC CHPE metadata out of libwinecrt0 (winebuild writes it for Wine's own
+    # modules), so DXMT's DLLs, which link libwinecrt0 and the MinGW default libraries, now also pull
+    # MinGW's chpe.o for __chpe_metadata. Both define the same __icall_helper_arm64ec; libwinecrt0 comes
+    # first on the command line, and lld keeps that one.
+    if [ "$arch" = arm64ec ] && grep -q '^Wine version 11.2[2-9]' "$R/wine/VERSION"; then
+        printf "\n[built-in options]\nc_link_args = ['-Wl,--allow-multiple-definition']\ncpp_link_args = ['-Wl,--allow-multiple-definition']\n" >> "$X"
+    fi
     # ntdll/winecrt0/dbghelp import libraries are produced by the Wine targets.
     if [ ! -f "$B/build.ninja" ]; then
         SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" meson setup "$B" "$R/dxmt" \
