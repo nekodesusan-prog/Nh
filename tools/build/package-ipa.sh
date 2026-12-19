@@ -36,6 +36,14 @@ fi
 rm -rf "$DERIVED" "$DIST/Payload"
 mkdir -p "$DIST"
 
+# iOS 27 SDK APIs (UISceneAccessory for the TV display) compile only with that SDK; GitHub's
+# macOS 26 runners can carry Xcode 26 only (tools/build/ci-select-xcode.sh).
+IOS_SDK_MAJOR="$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)"
+SWIFT_SDK_FLAGS=()
+if [[ "$IOS_SDK_MAJOR" -ge 27 ]]; then
+  SWIFT_SDK_FLAGS=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) MADEIRA_IOS27_SDK")
+fi
+echo "iOS SDK $IOS_SDK_MAJOR: ${SWIFT_SDK_FLAGS[*]+${SWIFT_SDK_FLAGS[*]}}"
 xcodebuild \
   -project "$ROOT/app/Madeira.xcodeproj" \
   -scheme Madeira \
@@ -47,6 +55,7 @@ xcodebuild \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY='' \
+  ${SWIFT_SDK_FLAGS[@]+"${SWIFT_SDK_FLAGS[@]}"} \
   build
 
 [[ -d "$APP" ]] || { echo "ERROR: xcodebuild succeeded but Madeira.app is missing" >&2; exit 1; }

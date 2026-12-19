@@ -175,6 +175,7 @@ enum ExternalDisplay {
 
     @MainActor static func registerAccessory(in scene: UIWindowScene) {
         guard enabled, registration == nil else { return }
+        #if MADEIRA_IOS27_SDK
         guard #available(iOS 27.0, *) else {
             LogStore.shared.log("[display] TV accessory not registered: iOS below 27")
             return
@@ -187,6 +188,11 @@ enum ExternalDisplay {
         cfg.delegateClass = ExternalDisplaySceneDelegate.self
         registration = vc.registerSceneAccessory(UISceneAccessory.externalNonInteractive(sceneConfiguration: cfg))
         LogStore.shared.log("[display] TV accessory registered (iOS 27)")
+        #else
+        // Built with an iOS SDK below 27 (tools/build/package-ipa.sh sets MADEIRA_IOS27_SDK from
+        // the SDK version): UISceneAccessory does not exist there.
+        LogStore.shared.log("[display] TV accessory not registered: app built without the iOS 27 SDK")
+        #endif
     }
 
     /// An external-display scene that connected before the delegate handled it.
