@@ -2077,6 +2077,18 @@ typedef struct {
 static volatile unsigned long long ios_rr_pages[IOS_RRPAGE_MAX];
 static volatile unsigned ios_rr_pages_n;
 
+/* The emulator's heap band: [0x7c00000000, 0x8000000000), or the arena itself when
+ * env.MADEIRA_TOP_HOLD = 1 moved it. The old band is then the program's own 48 GB
+ * reservation, and a fault there is the program's: never recovered with zeros. */
+static inline int ios_in_fex_heap_band( unsigned long long a )
+{
+    extern int ios_top_hold_active;
+    extern ULONG_PTR ios_fex_arena_base_unix, ios_fex_arena_end_unix;
+
+    if (ios_top_hold_active) return a >= ios_fex_arena_base_unix && a < ios_fex_arena_end_unix;
+    return a >= 0x7C00000000ULL && a < 0x8000000000ULL;
+}
+
 void ios_reclaim_note_page( unsigned long long pg );
 void ios_reclaim_note_page( unsigned long long pg )
 {
@@ -2094,7 +2106,7 @@ void ios_reclaim_pages_report( const char *when, unsigned long long fault_addr )
     for (i = 0; i < shown; i++)
     {
         unsigned long long pg = ios_rr_pages[i];
-        if (pg >= 0x7C00000000ULL && pg < 0x8000000000ULL) in_fex_band++;
+        if (ios_in_fex_heap_band( pg )) in_fex_band++;
     }
     dprintf( STDERR_FILENO,
              "[reclaim-census] rev=ml329 at=%s fault=0x%llx : %u pages zero-filled this run, "
@@ -2105,7 +2117,7 @@ void ios_reclaim_pages_report( const char *when, unsigned long long fault_addr )
     for (i = 0; i < shown && i < 16; i++)
         dprintf( STDERR_FILENO, "[reclaim-census]   pg[%u]=0x%llx%s\n", i,
                  (unsigned long long)ios_rr_pages[i],
-                 (ios_rr_pages[i] >= 0x7C00000000ULL && ios_rr_pages[i] < 0x8000000000ULL) ? "  <== FEX heap" : "" );
+                 ios_in_fex_heap_band( ios_rr_pages[i] ) ? "  <== FEX heap" : "" );
 }
 
 /* ml369 (#63): defined after setup_exception (needs save_context and
@@ -6554,7 +6566,7 @@ wx_done: ;
                     uint64_t rx = (uint64_t)(uintptr_t)ios_jit_rx_base_global;
                     int in_pool_rx = (rx && fa >= rx && fa < rx + ios_jit_pool_size_global) ||
                                      ios_jit_low_contains( (uintptr_t)fa );   /* madeira-bcd pool-low */
-                    int in_band    = (fa >= 0x7C00000000ULL && fa < 0x8000000000ULL);
+                    int in_band    = ios_in_fex_heap_band( fa );
 
                     if (in_pool_rx || in_band)
                     {
@@ -6669,7 +6681,7 @@ wx_done: ;
                         goto skip_reclaim_band;
                 }
                 if (!handled && fa != (uint64_t)fault_pc &&
-                    fa >= 0x7C00000000ULL && fa < 0x8000000000ULL)
+                    ios_in_fex_heap_band( fa ))
                 {
                     static volatile uint64_t rr_pg[16] = {0};
                     static volatile uint32_t rr_n[16]  = {0};

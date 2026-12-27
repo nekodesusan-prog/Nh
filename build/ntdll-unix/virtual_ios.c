@@ -33866,6 +33866,97 @@ static NTSTATUS get_extended_params( const MEM_EXTENDED_PARAMETER *parameters, U
  *             NtAllocateVirtualMemoryEx   (NTDLL.@)
  *             ZwAllocateVirtualMemoryEx   (NTDLL.@)
  */
+/* [top-hold]: env.MADEIRA_TOP_HOLD = 1, for a program that reserves 48 GB in one
+ * block (off by default).
+ *
+ * An Unreal Engine 5 title reserves 0xc00000000 bytes, unhinted, before it opens
+ * a window, and gives up when that fails (device logs of 2026-12-27). The only
+ * stretch that large is [0x7400000000, 0x8000000000), exactly 48 GB, and the
+ * emulator's arena is placed in it. arena-mb and jumbo-mb cannot arrange this:
+ * a smaller arena goes to the end of CoreAnimation's range, 0x7815000000, in the
+ * middle of the stretch, and the holdback then finds no hole.
+ *
+ * So hold the whole stretch before the arena is placed, as the jumbo holdback
+ * with a minimum size (nothing under 32 GB + 1 gets it), and put the arena in the
+ * V8 cage's holdback, which only a Chromium browser uses.
+ *
+ * Costs, hence opt-in: no V8 cage; and a 32-bit program cannot run, because the
+ * WoW64 emulator module takes its heap from [0x7c00000000, 0x8000000000) only
+ * (see fex_arena_covers); process_ios.c skips the Visual C++ installer an Unreal
+ * bootstrap program starts. Not combined with Social Club's layouts. */
+#define IOS_TOP_HOLD_BASE 0x7400000000ULL
+#define IOS_TOP_HOLD_SIZE 0xc00000000ULL     /* 48 GB, to the end of the 512 GB map */
+#define IOS_TOP_HOLD_MIN  0x800000001ULL
+
+int ios_top_hold_active;   /* the arena is in the cage's range (signal_arm64_ios.c reads it) */
+
+static int ios_top_hold_wanted(void)
+{
+    const char *e = getenv( "MADEIRA_TOP_HOLD" );   /* 1: hold the top 48 GB of the address space for one reservation of more than 32 GB (an Unreal Engine 5 game that stops at start with [jumbo#1] size=0xc00000000 st=0xc0000017) and move the emulator's arena below it. No 32-bit program and no Chromium browser can run in that session (default off) */
+    return e && e[0] == '1';
+}
+
+/* Returns 1 with the arena in *addr / *size, or 0 with the map as it was. */
+static int ios_top_hold_arena( mach_vm_address_t *addr, SIZE_T *size, unsigned long long cap,
+                               unsigned long long task_max )
+{
+    static int tried;
+    mach_vm_address_t h = IOS_TOP_HOLD_BASE, a = IOS_CAGE_BASE;
+    mach_vm_size_t asz = IOS_CAGE_REAL_SIZE;
+    kern_return_t kr;
+
+    if (tried || !ios_top_hold_wanted()) return 0;
+    tried = 1;
+    if (ios_sc_layout() || ios_jumbo_hold_size || !ios_cage_holdback_live ||
+        IOS_CAGE_BASE + IOS_CAGE_REAL_SIZE > IOS_TOP_HOLD_BASE ||
+        task_max < IOS_TOP_HOLD_BASE + IOS_TOP_HOLD_SIZE)
+    {
+        dprintf( 2, "[top-hold] MADEIRA_TOP_HOLD=1 not applied: it needs a 512 GB map (here 0x%llx), the V8 cage "
+                    "holdback (%d), no other holdback (%llu MB) and no MADEIRA_SC_PA_POOLS (%d)\n", task_max,
+                 ios_cage_holdback_live, (unsigned long long)ios_jumbo_hold_size >> 20, ios_sc_layout() );
+        return 0;
+    }
+    kr = mach_vm_map( mach_task_self(), &h, IOS_TOP_HOLD_SIZE, 0, VM_FLAGS_FIXED, MEMORY_OBJECT_NULL, 0, 0,
+                      PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY );
+    if (kr != KERN_SUCCESS)
+    {
+        dprintf( 2, "[top-hold] could not hold [0x%llx,0x%llx) (kr=%d) -- the arena stays where it was and a "
+                    "48 GB reservation will fail\n", IOS_TOP_HOLD_BASE, IOS_TOP_HOLD_BASE + IOS_TOP_HOLD_SIZE, (int)kr );
+        return 0;
+    }
+    /* The cage holdback is already ours and PROT_NONE, which is what the arena is
+     * too: it changes hands without being unmapped. arena-mb gives the rest back. */
+    if (cap && cap < asz)
+    {
+        mach_vm_size_t keep = (cap + 0xffff) & ~0xffffULL;
+        mach_vm_deallocate( mach_task_self(), a + keep, asz - keep );
+        asz = keep;
+    }
+    ios_cage_holdback_live = 0;
+    ios_jumbo_hold_base = (uintptr_t)IOS_TOP_HOLD_BASE;
+    ios_jumbo_hold_size = (size_t)IOS_TOP_HOLD_SIZE;
+    ios_jumbo_hold_min = (size_t)IOS_TOP_HOLD_MIN;
+    ios_jumbo_hold_keep = 0;
+    ios_top_hold_active = 1;
+    *addr = a;
+    *size = (SIZE_T)asz;
+    dprintf( 2, "[top-hold] HELD [0x%llx,0x%llx) for one reservation of more than 32 GB; FEX arena at 0x%llx "
+                "+%llu MB, in the V8 cage's place. 32-bit programs and Chromium browsers cannot run in this session\n",
+             IOS_TOP_HOLD_BASE, IOS_TOP_HOLD_BASE + IOS_TOP_HOLD_SIZE, (unsigned long long)a,
+             (unsigned long long)asz >> 20 );
+    return 1;
+}
+
+/* Undo of ios_top_hold_arena when the arena could not be registered (the caller has unmapped the arena). */
+static void ios_top_hold_drop(void)
+{
+    mach_vm_deallocate( mach_task_self(), IOS_TOP_HOLD_BASE, IOS_TOP_HOLD_SIZE );
+    ios_va_release_note();
+    ios_jumbo_hold_base = 0;
+    ios_jumbo_hold_size = ios_jumbo_hold_min = 0;
+    ios_top_hold_active = 0;
+}
+
 /***********************************************************************
  *           ios_reserve_fex_arena   (ml756)
  *
@@ -33925,6 +34016,8 @@ void ios_reserve_fex_arena(void)
     unsigned i;
     unsigned long long arena_task_max = 0;
     unsigned long long arena_size_cap = 0;   /* ml995 */
+    mach_vm_address_t top_addr = 0;          /* [top-hold] */
+    SIZE_T top_size = 0;
 
     if (done) return;
     done = 1;
@@ -34068,7 +34161,9 @@ void ios_reserve_fex_arena(void)
 
     for (i = 0; i < ARRAY_SIZE(plan); i++)
     {
-        if (arena_size_cap && (unsigned long long)plan[i].size > arena_size_cap)
+        /* [top-hold]: before the size cap, which it applies itself */
+        if (i == 0) ios_top_hold_arena( &top_addr, &top_size, arena_size_cap, arena_task_max );
+        if (!top_size && arena_size_cap && (unsigned long long)plan[i].size > arena_size_cap)
         {
             dprintf( 2, "[fex-arena] ml995 SKIP %s (%llu MB) -- over the %llu MB cap\n",
                      plan[i].what, (unsigned long long)plan[i].size >> 20,
@@ -34096,6 +34191,7 @@ void ios_reserve_fex_arena(void)
         /* madeira-bcd: env.MADEIRA_SC_PA_POOLS = 1 moves the first candidate 4 GB
          * up and holds the 4 GB below it (ios_sc_pa_hold_arena); without it this
          * is never taken. */
+        if (top_size) { addr = top_addr; size = top_size; goto sc_arena_placed; }
         if (i == 0 && ios_sc_pa_hold_arena( &addr, &size )) goto sc_arena_placed;
 
         /* ml802: 64KiB alignment mask. Wine's allocation granularity is 64KiB and
@@ -34201,7 +34297,8 @@ void ios_reserve_fex_arena(void)
             mach_vm_deallocate( mach_task_self(), addr, (mach_vm_size_t)size );
             /* madeira-bcd: the moved arena failed -- drop the hold, retry this
              * candidate where it always was */
-            if (ios_sc_brp_layout) { ios_sc_pa_drop_hold(); i--; }
+            if (top_size) { ios_top_hold_drop(); top_size = 0; i--; }
+            else if (ios_sc_brp_layout) { ios_sc_pa_drop_hold(); i--; }
             continue;
         }
 
@@ -34231,8 +34328,8 @@ void ios_reserve_fex_arena(void)
         dprintf( 2, "[fex-arena] ml799 RESERVED %s base=%p size=0x%llx -- held natively as "
                     "PROT_NONE for the process lifetime and registered FEX_ONLY; generic "
                     "placement cannot allocate here\n",
-                 plan[i].what, base, (unsigned long long)size );
-        if (size < 0x200000000ull)
+                 top_size ? "[top-hold]" : plan[i].what, base, (unsigned long long)size );
+        if (size < 0x200000000ull && !top_size)
             dprintf( 2, "[fex-arena] ml774 WARNING: only 0x%llx bytes. Sufficient for small "
                         "guests; heavy titles are expected to exhaust it.\n",
                      (unsigned long long)size );

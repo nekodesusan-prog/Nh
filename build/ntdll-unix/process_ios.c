@@ -1267,6 +1267,32 @@ static int ec_conhost_refuse( int arm64ec_session, const char *env, const WCHAR 
     return arm64ec_session && !(env && env[0] == '1') && ios_image_name_is( image, image_len, "conhost.exe" );
 }
 
+/* [top-hold]: is this the Visual C++ redistributable's installer? An Unreal bootstrap
+ * program probably compares the file version of msvcp140_2.dll with the redistributable it ships
+ * (14.50.35719 in the log of 2026-12-27; the registry marker was there and did not help): it runs
+ * vc_redist.arm64.exe at every start, waits for it and then starts the game whatever
+ * the installer changed. The installer is a 32-bit program, which cannot run while
+ * env.MADEIRA_TOP_HOLD = 1 holds the WoW64 emulator's address band (virtual_ios.c). */
+static int top_hold_is_vc_redist( const WCHAR *image, int len )
+{
+    static const char *const names[] = { "vc_redist", "vcredist" };
+    int start = len, i, j;
+
+    if (!image) return 0;
+    while (start > 0 && image[start - 1] != '\\' && image[start - 1] != '/') start--;
+    for (i = 0; i < 2; i++)
+    {
+        for (j = 0; names[i][j] && start + j < len; j++)
+        {
+            WCHAR c = image[start + j];
+            if (c >= 'A' && c <= 'Z') c += 32;
+            if (c != (WCHAR)names[i][j]) break;
+        }
+        if (!names[i][j]) return 1;
+    }
+    return 0;
+}
+
 /* ml2280 (testers' log, 2026-10-28): every aarch64 program in an ARM64EC session, for
  * the reason conhost is refused above. A launcher installer's service helper made
  * sechost start services.exe (aarch64) on demand; it faulted at 0x38 at its first
@@ -2046,6 +2072,33 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
                                 "MADEIRA_CONHOST_HEADLESS)\n" );
                 }
             }
+        }
+    }
+
+    /* [top-hold]: the Visual C++ installer is not run; a program that exits with 0 at
+     * once takes its place, so that the bootstrap goes on (see top_hold_is_vc_redist). */
+    {
+        extern int ios_top_hold_active;
+
+        if (ios_top_hold_active &&
+            top_hold_is_vc_redist( params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR) ))
+        {
+            static const WCHAR nt_cmdW[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s','\\',
+                                            's','y','s','t','e','m','3','2','\\','c','m','d','.','e','x','e',0};
+            static const WCHAR argsW[] = {'c','m','d','.','e','x','e',' ','/','c',' ','e','x','i','t',' ','0',0};
+
+            dprintf( 2, "[top-hold] %s is a 32-bit installer and cannot run in this session: cmd.exe /c exit 0 "
+                        "runs in its place\n", debugstr_us( &params->ImagePathName ) );
+            path.Buffer = (WCHAR *)nt_cmdW;
+            path.Length = sizeof(nt_cmdW) - sizeof(WCHAR);
+            path.MaximumLength = sizeof(nt_cmdW);
+            params->ImagePathName.Buffer = (WCHAR *)nt_cmdW + 4;
+            params->ImagePathName.Length = path.Length - 4 * sizeof(WCHAR);
+            params->ImagePathName.MaximumLength = path.MaximumLength - 4 * sizeof(WCHAR);
+            params->CommandLine.Buffer = (WCHAR *)argsW;
+            params->CommandLine.Length = sizeof(argsW) - sizeof(WCHAR);
+            params->CommandLine.MaximumLength = sizeof(argsW);
+            machine = 0;
         }
     }
 

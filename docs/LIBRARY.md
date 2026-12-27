@@ -183,7 +183,14 @@ and check-frontend fails if a setting is hidden from it. A profile holds:
   reports the size that was asked for. It is for a game that quits at start
   because such a reservation fails (Final Fantasy Tactics - The Ivalice
   Chronicles reserves 256 GB); a program that falls back to a smaller
-  reservation when a huge one fails is better off without it;
+  reservation when a huge one fails is better off without it. A
+  game that needs one real 48 GB block (some Unreal Engine 5 games: the log
+  shows `[jumbo#1] ... size=0xc00000000 ... st=0xc0000017` and no window
+  opens) needs `env.MADEIRA_TOP_HOLD = 1` in its config instead: the top 48 GB
+  of the address space is held for it and the emulator's arena moves below.
+  32-bit programs and Chromium browsers cannot run in that session; the 32-bit
+  Visual C++ installer an Unreal launcher starts is skipped (`[top-hold]` in the
+  log);
 - **Pause threads fully** (Automatic, On or Off): `MADEIRA_REAL_SUSPEND` for
   the session (ml730: a Wine SuspendThread really stops the thread instead of
   only snapshotting it). Automatic follows madeira.cfg's `real-suspend` when
