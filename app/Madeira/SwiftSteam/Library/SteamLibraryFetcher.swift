@@ -58,12 +58,16 @@ class SteamLibraryFetcher {
     /// Depot IDs included in the account's licenses, from the same package
     /// info the library uses (`depotids`). The installer consults it only when
     /// Steam refuses a depot key, to leave out a depot the account does not
-    /// own (another edition, extra content). Cached per session.
+    /// own (another edition, extra content). Cached for the licenses it was read from.
     private var ownedDepotCache: Set<UInt32>?
+    private var ownedDepotPackages: [UInt32] = []
+    /// (steam-library-complete) Another account or a new license reads the depots again. Set by the owner from its switch.
+    var renewsOwnedDepots = true
     func ownedDepotIDs() async throws -> Set<UInt32> {
-        if let cached = ownedDepotCache { return cached }
+        if !renewsOwnedDepots, let cached = ownedDepotCache { return cached }
         try await session.ensureConnected()
         let packageIDs = try await fetchLicenseList()
+        if let cached = ownedDepotCache, packageIDs == ownedDepotPackages { return cached }
         let tokens = try await fetchPICSAccessTokens(packageIDs: packageIDs)
         var depots = Set<UInt32>()
         for start in stride(from: 0, to: packageIDs.count, by: 50) {
@@ -79,7 +83,17 @@ class SteamLibraryFetcher {
             }
         }
         ownedDepotCache = depots
+        ownedDepotPackages = packageIDs
         return depots
+    }
+
+    /// (lossless-scaling) The app IDs in the account's licenses, read from Steam now. From BCD (Copyright 2026 thebcd69, GPL-3.0-only,
+    /// LICENSE-BCD.md), modified for Madeira in December 2026: nothing is cached.
+    func ownedAppIDs() async throws -> Set<UInt32> {
+        try await session.ensureConnected()
+        let packageIDs = try await fetchLicenseList()
+        let tokens = try await fetchPICSAccessTokens(packageIDs: packageIDs)
+        return Set(try await fetchAppIDsFromPackages(packageIDs: packageIDs, tokens: tokens))
     }
 
     /// Fetches PICS info for a single app on demand: one token round trip and
@@ -167,6 +181,42 @@ class SteamLibraryFetcher {
         return app
     }
 
+    // MARK: - Free games
+
+    /// Asks Steam for the free license of an app (ClientRequestFreeLicense), as
+    /// Steam's own "Add to Library" button on a free game's store page does.
+    /// Returns the app IDs Steam granted; empty when the app is not free or the
+    /// account already has it. A grant makes Steam push a new license list.
+    func requestFreeLicense(appID: UInt32) async throws -> (eresult: UInt64, grantedApps: [UInt32], grantedPackages: [UInt32]) {
+        try await session.ensureConnected()
+        var request = ProtobufEncoder()
+        request.writeUInt32(fieldNumber: 2, value: appID)   // appids (repeated)
+        let response = try await session.sendAndWait(eMsg: .clientRequestFreeLicense, body: request.data,
+                                                     responseEMsg: .clientRequestFreeLicenseResponse, timeout: 15)
+        var decoder = ProtobufDecoder(response.body)
+        var result: UInt64 = 2
+        var packages: [UInt32] = [], apps: [UInt32] = []
+        func ids(_ wire: ProtoWireType, into list: inout [UInt32]) throws {
+            if wire == .lengthDelimited {   // packed
+                var packed = ProtobufDecoder(try decoder.readBytes())
+                while !packed.isAtEnd { list.append(UInt32(truncatingIfNeeded: try packed.readVarint())) }
+            } else {
+                list.append(UInt32(truncatingIfNeeded: try decoder.readVarint()))
+            }
+        }
+        while let tag = try decoder.readTag() {
+            switch (tag.fieldNumber, tag.wireType) {
+            case (1, .varint): result = try decoder.readVarint()
+            case (2, .varint), (2, .lengthDelimited): try ids(tag.wireType, into: &packages)
+            case (3, .varint), (3, .lengthDelimited): try ids(tag.wireType, into: &apps)
+            default: try decoder.skip(wireType: tag.wireType)
+            }
+        }
+        SteamLog.event("[steam-free] request app=\(appID) eresult=\(result) packages=\(packages.map(String.init).joined(separator: ",")) apps=\(apps.map(String.init).joined(separator: ","))")
+        if result == 1, !packages.isEmpty { session.addGrantedLicenses(packages) }
+        return (result, apps, packages)
+    }
+
     // MARK: - Beta branches
 
     /// The private branches a beta code opens for an app (CheckAppBetaPassword),
@@ -227,8 +277,13 @@ class SteamLibraryFetcher {
         }
         SteamLog.event("[steam-branch] private-depots app=\(appID) eresult=\(result) bytes=\(section.count)")
         guard result == 1, section.count <= 4 << 20 else { return [:] }
+        if Self.readsPrivateText, VDFParser.isTextVDF(section) { return VDFParser.parseTextVDF(from: section) }
         return VDFParser.parseBinaryVDF(from: section)
     }
+
+    /// (steam-private-beta) Steam sends a private branch's depots as text KeyValues, like an app's info.
+    /// `env.MADEIRA_STEAM_PRIVATE_BETA_TEXT = 0`: they are read as binary only, as before.
+    nonisolated static var readsPrivateText: Bool { MadeiraConfig.flag("MADEIRA_STEAM_PRIVATE_BETA_TEXT") }
 
     /// Points install info at a branch: `branch` when PICS lists it, else public.
     /// A password-protected branch first takes its manifests from Steam with the
@@ -380,6 +435,11 @@ enum VDFParser {
     private static let typeString: UInt8 = 0x01
     private static let typeInt32: UInt8 = 0x02
     private static let typeEnd: UInt8 = 0x08
+
+    /// Text KeyValues begin with a quoted name; binary ones with a type byte (0-8).
+    static func isTextVDF(_ data: Data) -> Bool {
+        data.first { ![0x20, 0x09, 0x0A, 0x0D].contains($0) } == 0x22
+    }
 
     /// Parse a binary KeyValues blob (a private branch's depot section) into
     /// the nested dictionary `parseTextVDF` returns: numbers become their

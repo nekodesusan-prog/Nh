@@ -90,6 +90,8 @@ prelude = r'''
 #include <sys/mman.h>
 #include <linux/falloc.h>
 #include <pthread.h>
+/* swap-release-remap: tests/host/check-swap-release-remap.py runs the real one */
+static int ios_swap_copy_back_remap( char *oa, size_t olen ) { (void)oa; (void)olen; return 0; }
 /* ml1291's deferred punches: a worker thread, the free list under virtual_mutex, and
  * ml1293's MS_KILLPAGES (Darwin: drop dirty pages before the punch; a plain msync here). */
 #define pthread_setname_np(name) ((void)(name))   /* Darwin's one-argument form */
@@ -480,7 +482,7 @@ armexpr = mimv[arm:mimv.index(';', arm)]
 for part in ('IMAGE_FILE_MACHINE_AMD64', 'IMAGE_NT_OPTIONAL_HDR64_MAGIC', '!image_info->is_hybrid', '!image_info->wine_builtin',
              '!ios_wow_base()', '!ios_map_resource_view'):
     check(part in armexpr, 'armed only for the [x64-image] images: ' + part)
-x64 = mimv[mimv.index('if (ios_x64_image_nocopy_enabled() && !ios_map_resource_view && !ios_wow_base() &&'):]
+x64 = mimv[mimv.index('if ((ios_x64_image_nocopy_enabled() || ios_x64_image_auto_nocopy( total_size )) && !ios_map_resource_view && !ios_wow_base() &&'):]
 check('view->protect |= VPROT_X64DATA;' in x64[:800], 'the [x64-image] mark the flush re-checks is still set here')
 check('ios_swap_image_npend = 0;' in mimv[:loop], 'stale notes are dropped before the loop')
 

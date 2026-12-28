@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Ported from a community host check; anchors are the merged engine code's.
+# Portions copyright 2026 thebcd69 (BCD): code taken from https://github.com/thebcd69/bcd-games
+# under GPL-3.0-or-later and modified for Madeira in October and November 2026. See THIRD-PARTY-NOTICES.md.
 """env.MADEIRA_ALIAS_RELEASE: anonymous JIT aliases follow MEM_RELEASE and MEM_DECOMMIT.
 
 A 64-bit title froze loading a save. It released a 4 GB arena at 0x7a00000000
@@ -61,7 +62,11 @@ def function(source, signature):
 enabled = function(src, 'static int ios_alias_release_enabled(void)')
 release = function(src, 'static void ios_alias_release_view( const void *base, size_t size )')
 foreign = function(src, 'static int ios_pool_foreign_overlap( uintptr_t rw_start, size_t size )')
-split = function(src, 'static const char *ios_decommit_alias_split( char *base, size_t size,')
+# decommit-guard: the plain parts go through ios_decommit_zero_part; every guest page counts as committed here
+split = ('static int ios_decommit_guard_on(void) { return 1; }\n'
+         'static size_t ios_decommit_zero_committed( char *a, char *b ) { memset( a, 0, b - a ); return b - a; }\n'
+         + function(src, 'static void ios_decommit_zero_part( char *start, char *end )')
+         + function(src, 'static const char *ios_decommit_alias_split( char *base, size_t size,'))
 check("the switch is read once in virtual_ios.c", src.count('getenv( "MADEIRA_ALIAS_RELEASE" )') == 1)
 
 cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")

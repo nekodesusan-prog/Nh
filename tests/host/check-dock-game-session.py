@@ -39,7 +39,7 @@ check('DockGameSession.has32BitProgram(in: gameFolder, machine: DockInstallers.m
       'a Dock game with a 32-bit program of its own has ntdll hold one guest-window placeholder; every other start clears it')
 ntdll = (ROOT / 'build/ntdll-unix/virtual_ios.c').read_text(encoding='utf-8', errors='replace')
 check(re.search(r'getenv\( "MADEIRA_WOW_HOLD_WINDOWS" \);\s*/\* N:', ntdll) is not None
-      and 'want = hold_n > IOS_WOW_MAX_WINDOWS ? IOS_WOW_MAX_WINDOWS : (unsigned)hold_n;' in ntdll,
+      and 'want = hold_n > IOS_WOW_MAX_PLACEHOLDERS ? IOS_WOW_MAX_PLACEHOLDERS : (unsigned)hold_n;' in ntdll,
       'ntdll reads MADEIRA_WOW_HOLD_WINDOWS at session start, bounded by the window registry')
 check(re.search(r'if MadeiraConfig\.flag\("MADEIRA_WOW_HOLD_FOR_GAME"\) \{[^\n]*//[^\n]*\n\s*setenv\("MADEIRA_WOW_HOLD_FOR", game\.windowsInstallPath \+ "\\\\", 1\)', content) is not None
       and content.count('unsetenv("MADEIRA_WOW_HOLD_FOR")') == 2,
@@ -341,7 +341,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (tmp / 'main.swift').write_text(main)
     shutil.copy(ROOT / 'app/Madeira/DockGameSession.swift', tmp / 'DockGameSession.swift')
     exe = tmp / 'check'
-    cmd = [swiftc, '-swift-version', '5', '-o', str(exe), str(tmp / 'Stub.swift'), str(tmp / 'DockGameSession.swift'), str(tmp / 'main.swift')]
+    cmd = [swiftc, '-swift-version', '5', '-o', str(exe), str(tmp / 'Stub.swift'), str(tmp / 'DockGameSession.swift'), str(ROOT / 'app/Madeira/RegistryText.swift'), str(tmp / 'main.swift')]
     build = subprocess.run(cmd, capture_output=True, text=True)
     if build.returncode:
         print(build.stdout, build.stderr)

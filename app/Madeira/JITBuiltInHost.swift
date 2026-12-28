@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Madeira Converter Exception: see LICENSE-EXCEPTION.md
+// MadeiraLCHelper (end of file) is ported from BCD 0.1.1024 (thebcd69), GPL-3.0-only with section 7 terms;
+// portions copyright 2026 le0-VV (its lookup for LiveContainer 3.8.14).
 
 import Foundation
 
@@ -51,8 +53,8 @@ enum MadeiraBuiltInJIT {
         guard #available(iOS 26.0, *) else {
             return "Built-in JIT requires iOS 26 or later."
         }
-        if getenv("LC_HOME_PATH") != nil {
-            return "Built-in JIT is unavailable inside LiveContainer. Choose StikDebug instead."
+        if MadeiraLCHelper.inside, MadeiraLCHelper.state != .ready {
+            return MadeiraLCHelper.state.message
         }
         return nil
 #endif
@@ -181,6 +183,137 @@ private final class HelperRequest {
 
     private static func error(_ code: Int, _ message: String) -> NSError {
         NSError(domain: "MadeiraBuiltInJIT", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}
+
+/// self-reopen: Madeira runs one game each time it is opened. With Built-in StikJIT the helper can open it again:
+/// it connects to this device's app service, says so, Madeira ends, and the helper opens it once the process is gone.
+/// Madeira ends only after the helper is connected; when that fails, the player gets the notice there was before.
+/// Off by default: env.MADEIRA_SELF_REOPEN = 1 in madeira.cfg turns it on. Log tag: [self-reopen].
+@MainActor
+enum MadeiraReopen {
+    static var enabled: Bool { MadeiraConfig.flag("MADEIRA_SELF_REOPEN", fallback: false) }
+    /// The helper needs the pairing file and LocalDevVPN, and a try that failed in this app run is not repeated.
+    static var offered: Bool {
+        enabled && !failed && !MadeiraLCHelper.inside && JITCoordinator.shared.resolvedMethod == .builtIn
+            && MadeiraBuiltInJIT.isAvailable && MadeiraBuiltInJIT.helperIdentifier != nil
+            && JITCoordinator.shared.pairingImported && LoopbackProbe.vpnInterfaceUp
+    }
+    /// What the button that closes Madeira says.
+    static var closeTitle: String { offered ? L("Reopen Madeira") : L("Close Madeira") }
+
+    private static var failed = false
+    /// The running try: what to do before Madeira ends, and what to do instead when it cannot reopen.
+    private static var attempt: (ready: () -> Void, instead: () -> Void)?
+
+    /// Ends Madeira so that it opens again by itself, after `ready`; `instead` when that is not possible.
+    static func run(ready: @escaping () -> Void = {}, instead: @escaping () -> Void) {
+        guard attempt == nil else { return }
+        guard offered, let bundleID = Bundle.main.bundleIdentifier, let pairing = try? JITPairingFileStore.data() else {
+            instead()
+            return
+        }
+        attempt = (ready, instead)
+        LogStore.shared.log("[self-reopen] asking the JIT helper to open Madeira again")
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(), nil,
+            { _, _, _, _, _ in DispatchQueue.main.async { MainActor.assumeIsolated { MadeiraReopen.end() } } },
+            MadeiraJITRequest.reopenReadyName(pid: getpid(), bundleID: bundleID) as CFString, nil, .deliverImmediately)
+        RemotePairingPort.resolve { port in
+            MadeiraBuiltInJIT.send(.reopen(pid: getpid(), bundleID: bundleID, pairingData: pairing, rsdPort: port)) { result in
+                switch result {
+                case .success(let response): giveUp(response.message)
+                case .failure(let error): giveUp(error.localizedDescription)
+                }
+            }
+        }
+        // The port lookup takes up to 3.8 s and the helper gives itself 8 s to connect.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 14) { giveUp("the helper did not answer in time") }
+    }
+
+    /// The helper is connected and waits for this process to end.
+    private static func end() {
+        guard let attempt else { return }
+        attempt.ready()
+        LogStore.shared.log("[self-reopen] the helper is connected; Madeira ends now and the helper opens it again")
+        exit(0)
+    }
+
+    private static func giveUp(_ why: String) {
+        guard let attempt else { return }
+        self.attempt = nil
+        failed = true
+        LogStore.shared.log("[self-reopen] Madeira cannot open itself again: \(why)", level: .error)
+        attempt.instead()
+    }
+}
+
+/// livecontainer-jit: LiveContainer 3.8.13 (nightly of Nov 8 2026) and newer can start a guest app's own
+/// extensions ("Helper Process Support", a switch in the app's settings there). This finds out once per
+/// run whether it does so for Madeira's JIT helper; a normal installation never gets past `inside`.
+/// Off switch: env.MADEIRA_LC_JIT = 0 in madeira.cfg (both JIT methods are refused there, as before).
+enum MadeiraLCHelper {
+    enum State: String {
+        case off, multitask, tooOld, switchOff, notPrepared, noHelper, ready
+
+        var message: String {
+            switch self {
+            case .ready:
+                return "Built-in JIT works here through LiveContainer's Helper Process Support."
+            case .off:
+                return "Built-in JIT is unavailable inside LiveContainer. Choose StikDebug instead."
+            case .multitask:
+                return "Built-in JIT can't start in a LiveContainer multitask window. Open Madeira full screen, or choose StikDebug."
+            case .tooOld:
+                return "Built-in JIT needs LiveContainer 3.8.13 or newer. Update LiveContainer and install Madeira in it again, or choose StikDebug."
+            case .switchOff:
+                return "In LiveContainer, open Madeira's settings, turn on Helper Process Support, then open Madeira again. Or choose StikDebug."
+            case .notPrepared:
+                return "Helper Process Support is on, but LiveContainer sets the helper up only when an app is installed. Install Madeira in LiveContainer again, or choose StikDebug."
+            case .noHelper:
+                return "LiveContainer did not provide Madeira's JIT helper. Check that LiveContainer was installed with its app extensions, or choose StikDebug."
+            }
+        }
+    }
+
+    static let inside = getenv("LC_HOME_PATH") != nil
+    static let enabled = MadeiraConfig.flag("MADEIRA_LC_JIT", fallback: true)
+    static let state: State = look()
+
+    /// Pure, for the host check. `switchOn` is nil when LiveContainer has no such setting.
+    static func decide(enabled: Bool, multitask: Bool, switchOn: Bool?, prepared: Bool, found: Bool) -> State {
+        guard enabled else { return .off }
+        if multitask { return .multitask }
+        guard let switchOn else { return .tooOld }
+        guard switchOn else { return .switchOff }
+        guard prepared else { return .notPrepared }
+        return found ? .ready : .noHelper
+    }
+
+    private static func look() -> State {
+        guard inside else { return .off }
+        let multitask = getenv("LP_HOME_PATH") != nil   // set only in LiveContainer's multitask process
+        let info = NSDictionary(contentsOfFile: (Bundle.main.bundlePath as NSString).appendingPathComponent("LCAppInfo.plist"))
+        let switchOn = info?["helperProcessesSupport"] as? Bool
+        let helper = Bundle.main.builtInPlugInsURL?.appendingPathComponent("MadeiraJITHelper.appex")
+        let prepared = helper.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("LCAppExtension.plist").path) } ?? false
+        // The lookup itself is made only when everything before it is in order.
+        let ask = decide(enabled: enabled, multitask: multitask, switchOn: switchOn, prepared: prepared, found: true) == .ready
+        var found: String?
+        if ask, let helper, let identifier = Bundle(url: helper)?.bundleIdentifier {
+            if NSClassFromString("NSExtension") == nil {
+                dlopen("/System/Library/Frameworks/ExtensionFoundation.framework/ExtensionFoundation", RTLD_NOW)
+            }
+            if let extensionClass = NSClassFromString("NSExtension"),
+               let object = try? unsafeBitCast(extensionClass as AnyObject, to: NSExtensionClassShim.self).extension(withIdentifier: identifier),
+               let cls = object_getClass(object) {
+                found = String(cString: class_getName(cls))
+            }
+        }
+        let state = decide(enabled: enabled, multitask: multitask, switchOn: switchOn, prepared: prepared, found: found != nil)
+        LogStore.shared.log("[lc-helper] multitask=\(multitask ? 1 : 0) switch=\(switchOn.map { $0 ? "on" : "off" } ?? "absent") "
+                            + "prepared=\(prepared ? 1 : 0) found=\(found ?? (ask ? "none" : "not asked")) -> \(state.rawValue)")
+        return state
     }
 }
 

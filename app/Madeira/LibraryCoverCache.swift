@@ -193,6 +193,36 @@ final class LibraryCoverCache {
         for key in keys { if let job = loading[key], job.lane == .ahead, job.cancelable { cancel(job) } }
     }
 
+    /// (hunt-cover-land) How many views on screen show each cover: a card and the page opened over it ask for the same one,
+    /// and the card going away must not take back what the page waits for.
+    private var watching: [String: Int] = [:]
+    func watch(_ key: String?, insteadOf old: String?) {
+        guard key != old else { return }
+        if let key { watching[key, default: 0] += 1 }
+        if let old, let count = watching[old] { watching[old] = count > 1 ? count - 1 : nil }
+    }
+
+    /// A SwiftUI card scrolled away before its cover landed (LibraryCachedArtwork): its request stops holding a place ahead
+    /// of the cards now on screen. A view's requests are high priority and were never dropped, so a fast scroll through a big
+    /// library queued every card it passed, the cards it stopped on waited behind them, and the backlog of decodes and
+    /// downloads made the page lag (the maintainer, Wave 7). A load already decoding, or one a zoom asked to reconsider, finishes.
+    /// (cover-withdraw)
+    func withdraw(_ source: Source) {
+        if CoverLand.on, watching[source.key] != nil { return }   // (hunt-cover-land) another view still waits for it
+        guard let job = loading[source.key], job.lane == .demand, !job.reconsider, !job.decodingDownload,
+              !(job.op?.isExecuting ?? false) else { return }
+        job.demanded = false
+        if job.cancelable { cancel(job) }
+    }
+
+    /// The SwiftUI cards (LibraryCachedArtwork) keep about `cards` covers of `pixelWidth` resident, so scrolling back finds
+    /// them in memory instead of decoding them again; never below what the zoomable grid set, never above the ceiling.
+    func keepAtLeast(cards: Int, pixelWidth: Int) {
+        let bucket = Self.bucket(pixelWidth)
+        let bytes = min(Self.budgetCeiling, bucket * bucket * 3 / 2 * 4 * cards)
+        if bytes > budgetBytes { setBudget(bytes) }
+    }
+
     func dropIdle() {
         prefetchQueue = []
         let idle = loading.values.filter { $0.lane == .demand && $0.priority == .veryLow && $0.cancelable }
@@ -558,17 +588,38 @@ final class LibraryCoverCache {
         try? FileManager.default.removeItem(at: originURL(copy))
     }
 
-    nonisolated private static func downsample(url: URL, pixelWidth: Int) -> UIImage? {
+    nonisolated static func downsample(url: URL, pixelWidth: Int) -> UIImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         return downsample(source, pixelWidth: pixelWidth)
     }
 
-    nonisolated private static func downsample(data: Data, pixelWidth: Int) -> UIImage? {
+    nonisolated static func downsample(data: Data, pixelWidth: Int) -> UIImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         return downsample(source, pixelWidth: pixelWidth)
     }
 
+    /// ImageIO's decoders keep large buffers on the calling thread's stack (a crash report shows a fault 24 KB past the guard page of a 512 KB
+    /// OperationQueue worker, 22 frames deep). So the decode runs on its own thread with an 8 MB stack and the worker waits for it.
+    nonisolated private static let decodeStackSize = 8 * 1024 * 1024 // [cover-decode-big-stack]
+
     nonisolated private static func downsample(_ source: CGImageSource, pixelWidth: Int) -> UIImage? {
+        // The worker blocks on `done` until the thread finishes, so the source and the
+        // result are only touched by one thread at a time.
+        final class Box: @unchecked Sendable { let source: CGImageSource; var image: UIImage?; init(_ s: CGImageSource) { source = s } }
+        let box = Box(source)
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            box.image = downsampleOnThisThread(box.source, pixelWidth: pixelWidth)
+            done.signal()
+        }
+        thread.stackSize = decodeStackSize
+        thread.qualityOfService = .userInitiated
+        thread.start()
+        done.wait()
+        return box.image
+    }
+
+    nonisolated private static func downsampleOnThisThread(_ source: CGImageSource, pixelWidth: Int) -> UIImage? {
         guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let w = properties[kCGImagePropertyPixelWidth] as? CGFloat, let h = properties[kCGImagePropertyPixelHeight] as? CGFloat,
               w > 0, h > 0 else { return nil }
@@ -605,7 +656,9 @@ extension LibraryCoverCache.Source {
             let (file, key) = coverFile(named: name)
             return Self(key: key, file: file, urls: steamID.map { steam($0).urls } ?? [])
         }
-        return steamID.map { steam($0) }
+        if let steamID { return steam(steamID) }
+        // [store-art] A store's own app: that store's cover, from the app.
+        return StoreArt.cover(entry).map { Self(key: "store-art-" + $0.deletingPathExtension().lastPathComponent, file: $0) }
     }
 
     @MainActor private static var modificationTimes: [String: Double] = [:]
@@ -627,5 +680,109 @@ extension LibraryCoverCache.Source {
             modificationTimes[leaf] = time
         }
         return (url, "file-\(leaf)-\(Int(time * 1000))")
+    }
+}
+
+/// (hunt-cover-land) A cover that arrives is drawn by every card that waits for it. Off: env.MADEIRA_HUNT_COVER_LAND = 0.
+enum CoverLand {
+    static let on = MadeiraConfig.flag("MADEIRA_HUNT_COVER_LAND")
+}
+
+// MARK: - SwiftUI cards
+
+/// A cover for the SwiftUI cards (the list layouts, the original grid, and the GOG, itch.io, Epic Games and EA sections, which
+/// the zoomable grid also draws in SwiftUI). They used AsyncImage: every card decoded the full-size image on the main thread,
+/// nothing was kept on disk, and a card that scrolled away fetched its cover again when it came back, so a big library
+/// stuttered and covers kept popping in. This asks LibraryCoverCache instead: a downsampled bitmap at the card's pixel width
+/// (decoded off the main thread), resident in memory under its budget and kept on disk, and the best size already resident
+/// while the exact one loads. env.MADEIRA_LIBRARY_COVER_CACHE = 0 keeps AsyncImage.
+struct LibraryCachedArtwork: View {
+    let source: LibraryCoverCache.Source?
+    /// The glyph while there is no cover (nil: none, as for a not-downloaded Steam game, whose card draws its own).
+    var glyph: String? = "gamecontroller.fill"
+    @Environment(\.displayScale) private var scale
+    @State private var image: UIImage?
+    @State private var shownKey: String?
+    /// (hunt-cover-land) The key counted in LibraryCoverCache.watching while this card is on screen ("": on screen without a cover).
+    @State private var watched: String?
+
+    static let enabled = MadeiraConfig.flag("MADEIRA_LIBRARY_COVER_CACHE")
+
+    var body: some View {
+        GeometryReader { geometry in
+            let pixels = Int((geometry.size.width * scale).rounded(.up))
+            ZStack {
+                Color(uiColor: .secondarySystemFill)
+                if let image, shownKey == source?.variant {
+                    Image(uiImage: image).resizable().scaledToFill()
+                        .frame(width: geometry.size.width, height: geometry.size.height).clipped()
+                } else if let glyph {
+                    Image(systemName: glyph).font(.largeTitle).foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height).clipped()
+            .onAppear { watch(source?.key ?? ""); refresh(pixels) }
+            // Off screen before its cover landed: the request gives way to the cards now on screen (cover-withdraw).
+            .onDisappear { watch(nil); if let source, shownKey != source.variant { LibraryCoverCache.shared.withdraw(source) } }
+            .onChange(of: pixels) { _, now in refresh(now) }
+            .onChange(of: source?.variant) { _, _ in if watched != nil { watch(source?.key ?? "") }; refresh(pixels) }
+            .onReceive(LibraryCoverCache.shared.updates) { key in if lands(key) { refresh(pixels) } }
+        }
+        .accessibilityHidden(true)
+    }
+
+    /// (hunt-cover-land) A landed cover is announced by its game's key, which is not the variant of a not-downloaded game's card.
+    private func lands(_ key: String) -> Bool { key == source?.variant || CoverLand.on && key == source?.key }
+
+    private func watch(_ key: String?) {
+        LibraryCoverCache.shared.watch(key, insteadOf: watched)
+        watched = key
+    }
+
+    private func refresh(_ pixels: Int) {
+        guard let source, pixels > 0 else { image = nil; shownKey = nil; return }
+        LibraryCoverCache.shared.keepAtLeast(cards: 150, pixelWidth: pixels)
+        if let found = LibraryCoverCache.shared.image(for: source, pixelWidth: pixels) {
+            image = found.image; shownKey = source.variant
+        } else if shownKey != source.variant {
+            image = nil; shownKey = nil
+        }
+    }
+}
+
+extension LibraryCoverCache.Source {
+    /// A store's own cover (GOG, itch.io, Epic Games, EA), keyed by store and game.
+    static func store(_ store: String, _ id: String, _ url: URL?) -> Self? {
+        guard let url else { return nil }
+        return Self(key: "\(store)-\(id)", urls: [url])
+    }
+}
+
+// MARK: - Kept from the zoomable grid (its files are gone; the cover cache still uses these)
+
+/// The widest card a cover was ever drawn for, and the space around a cover inside its card.
+enum LibraryGridGeometry {
+    static let maxCard: CGFloat = 220
+    static let cardPadding: CGFloat = 4
+}
+
+/// Runs `action` on the next display frame.
+@MainActor final class LibraryGridNextFrame: NSObject {
+    private var link: CADisplayLink?
+    private let action: () -> Void
+    private static var waiting: Set<LibraryGridNextFrame> = []
+    private init(_ action: @escaping () -> Void) { self.action = action }
+    static func run(_ action: @escaping () -> Void) {
+        let next = LibraryGridNextFrame(action)
+        let link = CADisplayLink(target: next, selector: #selector(fire))
+        link.add(to: .main, forMode: .common)
+        next.link = link
+        waiting.insert(next)
+    }
+    @objc private func fire() {
+        link?.invalidate()
+        link = nil
+        Self.waiting.remove(self)
+        action()
     }
 }

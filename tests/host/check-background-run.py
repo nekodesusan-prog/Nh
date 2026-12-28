@@ -62,7 +62,8 @@ bg = body(driver, 'int madeira_audio_background(int keepalive, int mute, int hal
 check('g_bg_keepalive = keepalive && !halt;' in bg and 'g_bg_halt = halt ? 1 : 0;' in bg, 'halt wins over keepalive')
 check('ios_dev_create_locked(&fmt)' in bg and 'fmt.sample_rate = IOS_AUDIO_SAMPLE_RATE;' in bg,
       'keepalive makes the endpoint at the driver mix format when no client has')
-check('if (g_dev.au && !g_dev.running && !g_bg_halt && (any || g_bg_keepalive))' in bg, 'starts unless halted')
+check('if (g_dev.au && !g_dev.running && !g_bg_halt && (any || g_bg_keepalive)\n' in bg
+      and '&& !atomic_load_explicit(&g_dev_suspended, memory_order_acquire)) {' in bg, 'starts unless halted, or while iOS holds it')
 check('(g_bg_halt || (!any && !g_bg_keepalive))' in bg, 'stops when halted, or when nothing wants it')
 check('pthread_mutex_lock(&g_dev_lock);' in bg and 'pthread_mutex_unlock(&g_dev_lock);' in bg, 'under g_dev_lock')
 start = body(driver, 'static void ios_dev_start(void)')
@@ -70,7 +71,7 @@ check('!g_dev.running && !g_bg_halt' in start, 'a client start does not restart 
 idle = body(driver, 'static void ios_dev_stop_if_idle(void)')
 check('!any && !g_bg_keepalive' in idle, 'the last client stopping keeps a keepalive endpoint running')
 cb = body(driver, 'static OSStatus ios_audio_render_cb(')
-check(cb.index('ios_mix_stream(s, out') < cb.index('g_bg_mute') < cb.index('cb_epoch'),
+check(cb.index('ios_mix_stream(s, out') < cb.index('g_bg_mute') < cb.rindex('cb_epoch'),
       'mute silences after mixing, so rings drain and clocks keep time')
 resume = body(driver, 'void madeira_audio_resume_after_interruption(void)')
 check('AudioOutputUnitStop(g_dev.au);' in resume and 'AudioOutputUnitStart(g_dev.au);' in resume
@@ -118,8 +119,13 @@ check('_ = madeira_audio_background(1, 0, 0)' in body(run_src, '    private func
 check(sum('Winios/MetalBackgroundGate.m' in line for line in project.splitlines()) == 4, 'MetalBackgroundGate.m is in the app target')
 gate = (app / 'Winios/MetalBackgroundGate.m').read_text()
 commit = body(gate, 'static void mbg_commit(id self, SEL cmd)')
-check('if (![NSThread isMainThread]) mbg_wait();' in commit and commit.index('mbg_wait') < commit.index('(self, cmd)'),
+check('![NSThread isMainThread]' in commit and 'mbg_wait();' in commit and commit.index('mbg_wait') < commit.index('(self, cmd)'),
       'Metal gate: off the main thread a commit waits first, then the original runs')
+check('mbg_skip_render && mbg_inactive_now() && mbg_caller_is_renderbox' in commit
+      and commit.index('mbg_inactive_now') < commit.index('mbg_caller_is_renderbox'),
+      'Metal gate: the RenderBox caller lookup runs only while inactive (never on the active path)')
+check('/RenderBox.framework/' in gate and 'MADEIRA_METAL_GATE_SKIP_SYSTEM' in run_src,
+      'Metal gate: only RenderBox commits skip the wait; env.MADEIRA_METAL_GATE_SKIP_SYSTEM = 0 turns it off')
 check('UIApplicationWillResignActiveNotification' in gate and 'UIApplicationDidBecomeActiveNotification' in gate
       and 'while (mbg_inactive) pthread_cond_wait' in gate, 'Metal gate: waits from WillResignActive until DidBecomeActive')
 check('class_addMethod(cls, @selector(commit), (IMP)mbg_commit' in gate and 'method_setImplementation(m, (IMP)mbg_commit)' in gate,
@@ -178,6 +184,7 @@ final class UNUserNotificationCenter {
 enum MadeiraConfig {
     nonisolated(unsafe) static var values: [String: String] = [:]
     static func get(_ key: String) -> String? { values[key] }
+    static func flag(_ name: String, fallback: Bool = true) -> Bool { values["env." + name].map { $0 != "0" } ?? fallback }
     static func gameValue(_ key: String) -> String? { nil }
 }
 final class LogStore {
@@ -193,6 +200,7 @@ func madeira_audio_background(_ k: Int32, _ m: Int32, _ h: Int32) -> Int32 {
     audioCalls.append([k, m, h]); return (k == 1 && endpointStarts) ? 1 : 0
 }
 func madeira_metal_gate_install() -> Int32 { 1 }
+func madeira_metal_gate_skip_system(_ on: Int32) {}
 nonisolated(unsafe) var capCalls: [Int32] = []
 func madeira_bg_cpu_cap(_ p: Int32) { capCalls.append(p) }
 func madeira_bg_cpu_stats(_ c: UnsafeMutablePointer<Double>, _ w: UnsafeMutablePointer<Double>, _ h: UnsafeMutablePointer<Double>) {

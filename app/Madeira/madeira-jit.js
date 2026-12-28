@@ -48,6 +48,10 @@ let pid = get_pid();
 log(`Madeira JIT: pid = ${pid}`);
 let attachResponse = send_command(`vAttach;${pid.toString(16)}`);
 log(`Madeira JIT: attached = ${attachResponse}`);
+// Refused: nothing to serve, so end here and Madeira gets the reason.
+if (/^E[0-9a-f]{2}/i.test(attachResponse || '')) {
+    throw new Error(`the debugger could not attach to Madeira (${attachResponse})`);
+}
 
 // ml355: STOP SERVICING ANYTHING BUT BRK.
 //
@@ -76,11 +80,13 @@ log(`Madeira JIT: attached = ${attachResponse}`);
 }
 
 let detached = false;
+let deadReplies = 0;       // error or empty answers to `c` in a row
 let pending = null;        // stop packet returned by a continue we already sent
 let lastFaultKey = null;   // "tid:pc" of the last non-BRK stop
 let faultRepeats = 0;
 let faultLogs = 0;
 let sigLogs = 0;
+let unknownX16Logged = false;   // ml-er8
 // Hard ceiling on UI log lines: each log() drives a SwiftUI update, and it is
 // scene-update stalls that the watchdog kills for. Use ulog() everywhere
 // inside the stop loop; bare log() only for the few startup lines.
@@ -124,8 +130,12 @@ while (!detached) {
 
     if (!tid || !pc) {
         ulog(`Madeira JIT: failed to parse, continuing`);
+        // An empty answer is a lost connection, E23 no process: neither comes back, and `c` returns at once.
+        deadReplies = (!brkResponse || /^E[0-9a-f]{2}/i.test(brkResponse)) ? deadReplies + 1 : 0;
+        if (deadReplies >= 20) throw new Error(`the debugger connection was lost (${brkResponse || 'no answer'})`);
         continue;
     }
+    deadReplies = 0;
 
     let pcNum = littleEndianHexStringToNumber(pc);
 
@@ -270,15 +280,24 @@ while (!detached) {
             let addr = x0;
             if (x0 === 0n && x1 !== 0n) {
                 let allocResp = send_command(`_M${x1.toString(16)},rx`);
-                if (allocResp && allocResp.length > 0) {
+                // ml-er8: only a hex address is one; "Exx" is the GDB error reply (E08 would
+                // parse as 0xe08). Anything else leaves addr 0, so x0 = 0 tells Wine it failed.
+                if (allocResp && /^[0-9a-f]+$/i.test(allocResp) && !/^E[0-9a-f]{2}$/i.test(allocResp)) {
                     addr = BigInt(`0x${allocResp}`);
                     ulog(`Madeira JIT: allocated at 0x${addr.toString(16)}`);
+                } else {
+                    ulog(`Madeira JIT: allocation FAILED (reply "${allocResp}") -> x0 = 0 (ml-er8)`);
                 }
             }
 
             if (addr !== 0n && x1 !== 0n) {
                 let prepResp = prepare_memory_region(addr, x1);
                 ulog(`Madeira JIT: prepared = ${prepResp}`);
+                // ml-er8: StikDebug and StikJIT return "OK", and "" when the prepare failed
+                if (!prepResp) {
+                    ulog(`Madeira JIT: prepare FAILED at 0x${addr.toString(16)} -> x0 = 0 (ml-er8)`);
+                    addr = 0n;
+                }
             }
 
             send_command(`P0=${numberToLittleEndianHexString(addr)};thread:${tid};`);
@@ -318,13 +337,21 @@ while (!detached) {
             }
 
             send_command(`P0=${numberToLittleEndianHexString(success)};thread:${tid};`);
+
+        } else {
+            // ml-er8: a command this script does not know: x0 = 0 (failure), not the caller's x0
+            if (!unknownX16Logged) {
+                unknownX16Logged = true;
+                ulog(`Madeira JIT: unknown x16 = ${x16Num} -> x0 = 0 (ml-er8, logged once)`);
+            }
+            send_command(`P0=${numberToLittleEndianHexString(0n)};thread:${tid};`);
         }
 
     } else if (brkImm === 0x69) {
         // Legacy protocol
         ulog(`Madeira JIT: legacy BRK 0x69, x0=0x${x0.toString(16)}`);
         if (x0 !== 0n) {
-            prepare_memory_region(x0, x0);
+            prepare_memory_region(x0, x1);   // ml-er8: x1 is the size (was x0), as in StikDebug's legacy.js
         }
         send_command(`P0=${numberToLittleEndianHexString(x0)};thread:${tid};`);
     }

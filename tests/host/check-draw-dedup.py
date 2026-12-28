@@ -68,7 +68,7 @@ check("a replay starts and ends with nothing known (encoder handles are reused a
 draw = src[src.index("static void exec_draw(struct mad_exec *e, const struct mad_cmd *c) {"):]
 draw = draw[:draw.index("\n}\n")]
 need = [
-    "tess_go:\n    dd = mad_dd_begin(e->renc);",
+    "    }\n    dd = mad_dd_begin(e->renc);",   # after d3d12-empty-scissor's early return: a dropped draw notes nothing
     "    if (dd && (tv || gsemu)) dd = NULL;",
     "    if (dd && !mad_dd_pso(dd, c_pso.pso)) c_pso.type = WMTRenderCommandNop;",
     "        if (!dd || mad_dd_vp(dd, &c_vp.viewport)) MAD_APPEND(&c_vp);",
@@ -118,6 +118,8 @@ static LONG InterlockedCompareExchange(volatile LONG *p, LONG x, LONG cmp) { __a
 static LONG64 mad_qpc(void) { return 0; }
 static void d3d12_log(const char *fmt, ...) { (void)fmt; }
 static int QueryPerformanceFrequency(LARGE_INTEGER *f) { f->QuadPart = 1000000; return 1; }
+/* ml-erE057: mad_sc_pass_clamp_on sits between the helpers and exec_draw; the harness does not call it */
+static DWORD GetEnvironmentVariableA(const char *n, char *b, DWORD sz) { (void)n; (void)b; (void)sz; return 0; }
 
 /* The model render encoder: what Metal holds after each command. */
 struct model {

@@ -31,7 +31,8 @@ typedef struct { int protection; } vm_region_basic_info_data_64_t;
 #define MACH_PORT_NULL 0
 typedef struct { unsigned long long max_address; } task_vm_info_data_t;
 #define IOS_WOW_WINDOW_SIZE 0x100000000ULL
-#define IOS_WOW_MAX_WINDOWS 8
+#define IOS_WOW_MAX_WINDOWS 16
+#define IOS_WOW_MAX_PLACEHOLDERS 8
 #define IOS_WOW_CEF_POOLS_START ((ULONG_PTR)0x7400000000)
 static unsigned long long fake_max;
 static ULONG_PTR used_lo, used_hi;   /* one occupied region [used_lo, used_hi) */
@@ -45,6 +46,7 @@ static kern_return_t mach_vm_region( task_t t, mach_vm_address_t *a, mach_vm_siz
     if (*a < used_lo) *a = used_lo;
     *s = used_hi - *a; return KERN_SUCCESS; }
 static ULONG_PTR ios_usable_va_floor = 0x7038000000ULL, ios_furniture_ceiling = 0x73ffff0000ULL;
+static inline ULONG_PTR ios_usable_va_floor_big(void) { return ios_usable_va_floor; }   /* ios26-small-map */
 static void *user_space_limit = (void *)0x7fffffff0000ULL;
 unsigned long long ios_layerkit_lo, ios_layerkit_hi;   /* no CoreAnimation range measured */
 #define dprintf(fd, ...) fprintf( stderr, __VA_ARGS__ )

@@ -153,6 +153,11 @@ account that owns the depot, so ownership is Steam's decision, not Madeira's.
    hand), **Download in <language>**, which runs Repair with the new
    selection (the files of the previous language stay). Log:
    `[steam-depot] selection ... language=<depots>/<record>`.
+   Some copies include certain languages only. When Steam refuses every part of
+   the chosen language and the licenses list none of them, the game's own
+   language becomes one the licenses do list (log:
+   `[steam-language] app=<id> refused=<language> licensed=<language>`), and its
+   page says so. Off: `env.MADEIRA_STEAM_LICENSED_LANGUAGE = 0`.
 2. For each depot: the depot key, the manifest request code, a per-server
    authorization token, then the manifest from a content server (a single-entry
    zip; older depots encrypt the manifest as a whole). File names in a manifest
@@ -161,8 +166,9 @@ account that owns the depot, so ownership is Steam's decision, not Madeira's.
    eight tasks. A chunk is decrypted (AES-256, the IV first), decompressed
    (zstd, LZMA or zip, whichever container Steam served), checked against its
    size and Steam's Adler-32, and written in place. A failed chunk is retried on
-   another content server; servers that keep failing move to the back of the
-   rotation. Content servers come from Valve's directory and must be Valve's
+   another content server; a server that has failed three times more often than
+   it has recovered moves to the back of the rotation, and the others share the
+   chunks evenly. Content servers come from Valve's directory and must be Valve's
    own hosts, over HTTPS.
 4. Finished chunks are journaled under `steamapps/downloading/<appid>`. An
    interrupted, paused or failed install resumes without fetching them again,
@@ -277,7 +283,8 @@ beta takes each depot's manifest for the branch (`manifests.<branch>`), and the
 public one for a depot the beta does not change, as Valve's client does; the
 manifest request code names the branch for a depot with its own beta manifest
 (`app_branch`). For a password-protected beta, the code is checked again and
-Steam's private depot section (`ClientPICSPrivateBeta`, binary KeyValues) gives
+Steam's private depot section (`ClientPICSPrivateBeta`, text KeyValues; off
+`env.MADEIRA_STEAM_PRIVATE_BETA_TEXT = 0`: binary only) gives
 the branch's manifests; without a code Steam accepts, the download stops with
 "needs a beta code" instead of taking the public build. A branch Steam no
 longer lists falls back to public. The install record states the branch's
@@ -384,6 +391,9 @@ In `Documents/madeira.cfg`, all on by default:
   permission request.
 - `env.MADEIRA_STEAM_DLC = 0`: no owned DLC is listed or downloaded (above,
   "DLC").
+- `env.MADEIRA_STEAM_CDN_ROTATE = 0`: content servers are ordered by failure
+  count first, as before: one failure sends a server behind every server with
+  none, so a long download can end up on one server.
 
 `env.MADEIRA_STEAM_TRACE = 1` adds protocol trace lines (message names and
 result codes, never payloads or credentials).
@@ -495,7 +505,8 @@ as in Jfishin's tree; the name is generic.
 | `Library/SteamLibraryFetcher.swift` | 351 | 251 | Jfishin, extended (licensed depots, shared metadata); the hidden-app report removed |
 | `Install/AppManifestWriter.swift` | 184 | 101 | Jfishin's record writer (176 lines, in a folder named DRM in his tree; it writes Steam's own `appmanifest` format and nothing else), extended by 125hz: installed depots, shared depots, `CheckGuid` |
 | `lzma_shim.c/.h` | 85 | n/a | Jfishin |
-| `zstd_edu.c/.h` | 2056 | n/a | Meta Platforms (BSD-3-Clause selected), with Jfishin's error-safe wrapper; 1,986 lines identical to his copy |
+| `zstddeclib.c` | 19957 | n/a | Meta Platforms (BSD-3-Clause selected): the decoder of the official zstd 1.5.7 release, unmodified; `THIRD-PARTY-NOTICES.md` says how it was generated |
+| `zstd_shim.c/.h` | 29 | n/a | Madeira contributors |
 | `chunk_zip.c/.h` | 73 | n/a | 125hz |
 | `SteamOwnedLibrary.swift` | 559 | n/a | 125hz; the model is adapted from the fork's account model around Jfishin's flows; `SteamConnectionGate` |
 | `SteamInstall.swift` | 101 | n/a | 125hz |
@@ -608,8 +619,10 @@ live Steam, VPN, TLS-handshake or device behaviour.
 
 ## Not included, and limits
 
-- No Steam Cloud, no achievements, no workshop content. Beta branches: see
-  "Version (beta branches)" above. DLC: see "DLC" above.
+- Steam Cloud saves: see `docs/STEAM_CLOUD.md`. Workshop content: see
+  `docs/STEAM_WORKSHOP.md`. Achievements are recorded by Valve's client in
+  Madeira Dock and listed on Game details (`app/Madeira/SteamAchievements.swift`).
+  Beta branches: see "Version (beta branches)" above. DLC: see "DLC" above.
 - A file that a newer build no longer contains is not deleted by an update
   (the install keeps it); **Uninstall** removes the whole folder.
 - Only the account's licenses are read; family sharing and free-on-demand

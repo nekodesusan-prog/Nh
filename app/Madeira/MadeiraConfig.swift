@@ -27,9 +27,9 @@ enum MadeiraConfig {
         "jumbo-mb", "jumbo-keep-mb", "iat-noexec", "vmwatch", "no-local-read", "vsps-fill",
     ]
 
-    static var documents: URL? {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-    }
+    /// Looked up once: FileManager.urls(for:in:) touches the file system on every call, and the
+    /// library asked for it (through all()) many times per redraw on the main thread.
+    static let documents: URL? = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
     static var url: URL? { documents?.appendingPathComponent(fileName) }
     static var present: Bool { url.map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
 
@@ -38,8 +38,23 @@ enum MadeiraConfig {
     /// Cached: the library reads switches while it builds a page, which is the main thread in the middle
     /// of a scroll, and reading and parsing the file each time cost frames. Each call stats the file (a change by
     /// anyone is seen at once) and parses it again only when its modification time or size moved.
+    /// The stat itself is skipped when the last one was under a second ago: during a download the
+    /// library redraws several times a second and every card read switches, so the main thread spent
+    /// most of its time in stat (Test 12 log, Nov 11). Madeira's own writes call invalidate().
     static func all() -> [String: String] {
         guard let u = url else { return [:] }
+        let now = ProcessInfo.processInfo.systemUptime
+        cache.lock.lock()
+        // [cfg-calls]: says in the log when the cache is read hundreds of times a second (a screen
+        // redrawing in a loop), once per 10 s at most.
+        cache.calls += 1
+        if now - cache.windowStart >= 10 {
+            let rate = Double(cache.calls) / (now - cache.windowStart)
+            if cache.windowStart > 0, rate > 200 { fputs("[cfg-calls] madeira.cfg read \(Int(rate)) times a second\n", stderr) }
+            cache.calls = 0; cache.windowStart = now
+        }
+        if let hit = cache.value, now - cache.checkedAt < 1.0 { cache.lock.unlock(); return hit }
+        cache.lock.unlock()
         var info = stat()
         #if os(Linux)   // the host checks compile this file on Linux, where stat has st_mtim
         let stamp: String = stat(u.path, &info) == 0 ? "\(info.st_mtim.tv_sec).\(info.st_mtim.tv_nsec).\(info.st_size)" : ""
@@ -48,8 +63,9 @@ enum MadeiraConfig {
         #endif
         cache.lock.lock()
         defer { cache.lock.unlock() }
+        cache.checkedAt = now
         if let hit = cache.value, cache.stamp == stamp { return hit }
-        let parsed = stamp.isEmpty ? [:] : ((try? String(contentsOf: u, encoding: .utf8)).map(parse) ?? [:])
+        let parsed = stamp.isEmpty ? [:] : (readText(u).map(parse) ?? [:])
         cache.value = parsed; cache.stamp = stamp; cache.exists = !stamp.isEmpty
         return parsed
     }
@@ -59,6 +75,9 @@ enum MadeiraConfig {
         var value: [String: String]?
         var stamp = ""
         var exists = false
+        var checkedAt: TimeInterval = -1_000
+        var calls = 0
+        var windowStart: TimeInterval = 0
     }
     private static let cache = Cache()
     /// `present`, from the same cache as `all()`: no file system call per read.
@@ -77,6 +96,15 @@ enum MadeiraConfig {
             if !k.isEmpty { out[k] = v }
         }
         return out
+    }
+
+    /// [cfg-lossy-decode] A config file as text. One byte that is not valid UTF-8 (a pasted Latin 1
+    /// character, a cut multi-byte one) used to make the whole read fail, so every other key looked
+    /// unset and the next write dropped them all (upstream issue 617). Now the file always decodes: bad bytes
+    /// become U+FFFD and every key stays. nil only when the file cannot be read at all.
+    nonisolated static func readText(_ url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
     }
 
     /// The value for `key`, trimmed, or nil when unset. Falls back to the legacy
@@ -105,8 +133,16 @@ enum MadeiraConfig {
     /// with the same parser GameProfile uses.
     static func gameValue(_ key: String) -> String? {
         guard let p = getenv("MADEIRA_CFG_GAME"), case let path = String(cString: p), !path.isEmpty,
-              let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+              let text = readText(URL(fileURLWithPath: path)) else { return nil }
         return parse(text)[key].flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// (early-config-lines) A switch that is read before WineProcessBridge.m exports the env lines, or after a fix was
+    /// turned on for this game in the environment only: the game's own line, then madeira.cfg's, then the environment,
+    /// the order the native readers use. `old` is what the caller read before this, used while the switch is off.
+    static func early(_ name: String, old: @autoclosure () -> String?) -> String? {
+        guard flag("MADEIRA_EARLY_CONFIG_LINES") else { return old() }
+        return gameValue("env." + name) ?? get("env." + name) ?? getenv(name).map { String(cString: $0) }
     }
 
     /// Makes `text` the running game's lines: written and exported as
@@ -126,21 +162,54 @@ enum MadeiraConfig {
     /// upstream's behaviour unchanged.
     @discardableResult
     static func applyGame(_ text: String?) throws -> [String: String] {
+        endGame()
+        let applied = try writeGame(text)
+        // (game-line-first) `all()`, not flag(): the switch is app-wide and must not ask itself.
+        if let on = all()["env.MADEIRA_GAME_LINE_FIRST"], !["0", "off", "no", "false"].contains(on.lowercased()) { running.set(applied) }
+        return applied
+    }
+
+    /// (game-line-first) The running game's own lines, for flag(). Set by applyGame, cleared when the
+    /// session ends (LibraryModel.finish), so Settings and the library never see a game's lines.
+    /// Off by default: env.MADEIRA_GAME_LINE_FIRST = 1 in madeira.cfg turns this on; flag() reads madeira.cfg first, as before.
+    private final class Running: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pairs: [String: String] = [:]
+        func set(_ p: [String: String]) { lock.lock(); pairs = p; lock.unlock() }
+        func value(_ key: String) -> String? { lock.lock(); defer { lock.unlock() }; return pairs[key].flatMap { $0.isEmpty ? nil : $0 } }
+    }
+    private static let running = Running()
+    static func endGame() { running.set([:]) }
+
+    /// (cfg-semicolon) A game's own lines with one ";" taken off the end of a number: "pool-split = 1;" was read as "1;",
+    /// which counts as off (player log: "[madeira-env] game MADEIRA_X64_IMAGE_NOCOPY=1;"). Only plain numbers: a list
+    /// value may end in ";". Off: env.MADEIRA_CFG_SEMICOLON = 0 in madeira.cfg.
+    static func withoutSemicolons(_ text: String) -> String {
+        text.replacingOccurrences(of: #"(?m)^([ \t]*[A-Za-z][A-Za-z0-9_.-]*[ \t]*=[ \t]*-?[0-9]+)[ \t]*;[ \t]*(?=\r?$)"#,
+                                  with: "$1", options: .regularExpression)
+    }
+
+    private static func writeGame(_ raw: String?) throws -> [String: String] {
+        let clean = flag("MADEIRA_CFG_SEMICOLON")
+        let text = clean ? raw.map(withoutSemicolons) : raw
         let profileURL = bcdProfileURL()
         unsetenv("MADEIRA_CFG_GAME")
         let pairs = parse(text ?? "")
         guard let u = gameURL else { return [:] }
         if let profileURL {
-            let profileText = (try? String(contentsOf: profileURL, encoding: .utf8)) ?? ""
+            let ownText = readText(profileURL) ?? ""
+            let profileText = clean ? withoutSemicolons(ownText) : ownText
             let profilePairs = parse(profileText)
-            if pairs.isEmpty || text == nil {
+            // The game's own file is read as it is, unless a semicolon was taken out of it: then the copy below is.
+            if (pairs.isEmpty || text == nil) && profileText == ownText {
                 try? FileManager.default.removeItem(at: u)
                 if !profilePairs.isEmpty { setenv("MADEIRA_CFG_GAME", profileURL.path, 1) }
                 return profilePairs
             }
-            if let text {
+            do {
+                let text = text ?? ""
                 let merged = (text.hasSuffix("\n") ? text : text + "\n")
-                    + "# madeira-bcd: the game's own file (\(profileURL.lastPathComponent)), after the lines above so it wins\n"
+                    + "# the game's own file (\(profileURL.lastPathComponent)), after the lines above so it wins\n"
                     + profileText
                 try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try (merged.hasSuffix("\n") ? merged : merged + "\n").write(to: u, atomically: true, encoding: .utf8)
@@ -188,7 +257,7 @@ enum MadeiraConfig {
     static func set(_ key: String, _ value: String?) -> Bool {
         guard let u = url else { return false }
         if !present { migrateLegacy(log: { _ in }) }
-        let text = (try? String(contentsOf: u, encoding: .utf8)) ?? ""
+        let text = readText(u) ?? ""
         var lines = text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" }).map(String.init)
         if lines.last == "" { lines.removeLast() }
         lines.removeAll { line in
@@ -202,12 +271,16 @@ enum MadeiraConfig {
         do { try out.write(to: u, atomically: true, encoding: .utf8); return true } catch { return false }
     }
 
-    /// An app-side switch spelled like the native ones: `env.NAME = value` in
-    /// madeira.cfg, else the process environment, else `fallback`. Any value
-    /// other than "0" means on.
+    /// An app-side switch spelled like the native ones: the running game's own
+    /// `env.NAME = value` line, else madeira.cfg's, else the process environment, else
+    /// `fallback`: the order the native readers use (madeira_cfg_get). "0", "off",
+    /// "no" and "false" (any case) mean off; any other value means on (ml-er9: was
+    /// every value but "0").
     static func flag(_ name: String, fallback: Bool = true) -> Bool {
-        if presentCached, let v = all()["env." + name] { return v != "0" }
-        return getenv(name).map { String(cString: $0) != "0" } ?? fallback
+        func on(_ v: String) -> Bool { !["0", "off", "no", "false"].contains(v.lowercased()) }
+        if let v = running.value("env." + name) { return on(v) }
+        if presentCached, let v = all()["env." + name] { return on(v) }
+        return getenv(name).map { on(String(cString: $0)) } ?? fallback
     }
 
     /// One-time migration: with no madeira.cfg and at least one legacy file,

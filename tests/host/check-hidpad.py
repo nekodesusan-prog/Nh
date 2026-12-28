@@ -104,6 +104,13 @@ static void check_ids( void )
     assert( !hidpad_identity_from_env( "xinput" ) && !hidpad_identity_from_env( "DualSense " ) );
     hidpad_interface_link( ds, link, sizeof(link) );
     assert( !strcmp( link, "HID#VID_054C&PID_0CE6&MI_03#9&4d616465&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}" ) );
+    {
+        /* pad-xinput-hid: Unity looks for "IG_" in the path. */
+        const struct hidpad_identity *xi = hidpad_identity_from_env( "xinput-hid" );
+        assert( xi && xi->kind == HIDPAD_KIND_XINPUT && xi->vid == 0x045e && xi->pid == 0x028e );
+        hidpad_interface_link( xi, link, sizeof(link) );
+        assert( !strcmp( link, "HID#VID_045E&PID_028E&IG_00#9&4d616465&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}" ) );
+    }
     hidpad_interface_link( ds, link, 8 );
     assert( strlen( link ) == 7 );
 }
@@ -280,9 +287,9 @@ static void check_dualsense( void )
     free( p.pre );
 }
 
-static void check_generic( void )
+static void check_generic( const char *env )
 {
-    const struct hidpad_identity *id = hidpad_identity_from_env( "generic" );
+    const struct hidpad_identity *id = hidpad_identity_from_env( env );
     struct hidpad_report_state st = {0};
     struct winios_hidpad pad = {0};
     struct parsed p;
@@ -373,7 +380,8 @@ int main( void )
 {
     check_ids();
     check_dualsense();
-    check_generic();
+    check_generic( "generic" );
+    check_generic( "xinput-hid" );
     check_transport();
     return 0;
 }
@@ -390,8 +398,9 @@ b = server.index('\n}\n', server.index('static void ios_hidpad_publish(void)')) 
 publish = server[a:b].replace('#include "../hidpad/hidpad_ids.h"', '#include "hidpad_ids.h"')
 # The key helper is the hardware description keys' ios_hw_key (ios_hidpad_key
 # names it); it is defined above the HID block, so it is taken separately.
-k = server.index('static HANDLE ios_hw_key(')
-helper = server[k:server.index('\n}\n', k) + 3]
+k = server.index('static HANDLE ios_hw_key_levels(')   # the prototype, ios_hw_key, then ios_hw_key_levels itself
+e = server.index('\n}\n', server.index('static HANDLE ios_hw_key_levels( const char *base, const char *subpath, int parents_kept )\n{'))
+helper = server[k:e + 3]
 publish = helper + '\n' + publish
 
 registry = r'''
@@ -625,6 +634,16 @@ int main( void )
     n = find( CCS "\\Enum\\HID\\VID_1209&PID_4D47\\9&4d616465&0&0000" );
     assert( n && strstr( n->values, "Mfg=sz:Madeira;" ) );
     assert( find( CCS "\\Control\\DeviceClasses\\{4d1e55b2-f16f-11cf-88cb-001111000030}\\##?#HID#VID_1209&PID_4D47"
+                  "#9&4d616465&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}\\#\\Control" ) );
+
+    /* pad-xinput-hid: the HID half of an XInput pad. */
+    reset();
+    setenv( "MADEIRA_HIDPAD", "xinput-hid", 1 );
+    strcpy( live_link, "\\??\\HID#VID_045E&PID_028E&IG_00#9&4d616465&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}" );
+    ios_hidpad_publish();
+    n = find( CCS "\\Enum\\HID\\VID_045E&PID_028E&IG_00\\9&4d616465&0&0000" );
+    assert( n && strstr( n->values, "Mfg=sz:Microsoft;" ) && strstr( last_log, "045E:028E" ) );
+    assert( find( CCS "\\Control\\DeviceClasses\\{4d1e55b2-f16f-11cf-88cb-001111000030}\\##?#HID#VID_045E&PID_028E&IG_00"
                   "#9&4d616465&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}\\#\\Control" ) );
     return 0;
 }

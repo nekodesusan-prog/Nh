@@ -57,6 +57,9 @@ void winios_cancel_text(void);
  * dispatch inside. */
 void winios_set_compositor_frame(double x, double y, double w, double h);
 void winios_set_desktop_rect(double x, double y, double w, double h, int set);
+/* TV / AirPlay (MadeiraApp.swift ExternalDisplay), main thread: put the compositor
+ * on the TV's view (external = 1) or back on the phone window (external = 0). */
+void winios_compositor_set_host(void *view, int external);
 
 /* S2 trackpad pointer. (x, y) are ABSOLUTE wine-desktop pixels (the
  * Swift trackpad engine owns the cursor position); flags are raw
@@ -81,10 +84,14 @@ int winios_compositor_set_hidden(int hidden);
  * presents from (IOSDisplayShim) is never drawn as a GDI window; a Wine
  * session start clears the overlay. */
 void winios_note_game_metal_hwnd(void *hwnd);
+/* cover-window: the OpenGL presenter took the game layer (WiniosGL.m). */
+void winios_note_game_picture(void);
 void winios_session_reset(void);
 /* Ends a Dock session: explorer's desktop is asked to close (its own thread posts WM_CLOSE). */
 void winios_close_desktop(void);
 int winios_desktop_point_from_window(double wx, double wy, int *px, int *py);
+/* Main thread: a rectangle of the desktop (pixels) in window points, the reverse of the line above. 0: no desktop shown. */
+int winios_desktop_rect_to_window(double x, double y, double w, double h, double *wx, double *wy, double *ww, double *wh);
 /* Main thread: the client rectangle shown by the direct-mode Metal layer.
  * Returns 0 in desktop mode, for launcher dialogs, or before a valid frame. */
 int winios_game_client_rect(int *x, int *y, int *w, int *h);

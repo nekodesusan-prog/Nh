@@ -12,11 +12,16 @@
  * What is hidden (the value only; the name before it stays readable):
  *   - the value of an option or key whose name ends in token, password, passwd,
  *     passphrase, secret, ticket, apikey, sessionid, sessionkey, credential(s),
- *     authcode or authorization, or is pass or pwd, compared ignoring case and
+ *     authcode, authorization or studioauth, or is pass or pwd, compared ignoring case and
  *     the separators '_', '-' and '.'. The forms are -name VALUE, --name VALUE,
  *     /name VALUE and +name VALUE, the same with '=' or ':' instead of the
  *     space, name=VALUE and name:VALUE, and ?name=VALUE or &name=VALUE inside
  *     an argument (a URL's query);
+ *   - in the same forms, the value of a name that says who the player is: one
+ *     ending in username, displayname, personaname, accountname, nickname,
+ *     userid, accountid, personaid or epicuid (-epicusername=First Last). Only
+ *     here is the end of an argument known, so a name with a space is hidden
+ *     whole; an empty one (-epicusername=) does not hide the next argument;
  *   - a value shaped like a signed ticket or bearer token: alone, after any
  *     -name= or -name: (or a bare name=), or as a URL query value. A ticket is
  *     four or more colon-separated fields ending in a field of 16 or more
@@ -101,13 +106,30 @@ static inline int madeira_redact__credential_name(const void *s, size_t w, size_
     static const char *const ends[] =
     {
         "token", "password", "passwd", "passphrase", "secret", "ticket", "apikey", "sessionid",
-        "sessionkey", "credential", "credentials", "authcode", "authorization", NULL
+        "sessionkey", "credential", "credentials", "authcode", "authorization",
+        "studioauth",   /* roblox-studio-auth:/?code=... (roblox-browser-signin): the whole link */
+        NULL
     };
     static const char *const whole[] = { "pass", "pwd", NULL };
     size_t i;
 
     for (i = 0; ends[i]; i++) if (madeira_redact__name_is(s, w, b, e, ends[i], 0)) return 1;
     for (i = 0; whole[i]; i++) if (madeira_redact__name_is(s, w, b, e, whole[i], 1)) return 1;
+    return 0;
+}
+
+/* A name whose value says who the player is (a store's display name or account id). */
+static inline int madeira_redact__person_name(const void *s, size_t w, size_t b, size_t e)
+{
+    static const char *const ends[] =
+    {
+        "username", "displayname", "personaname", "accountname", "nickname",
+        "userid", "accountid", "personaid", "epicuid",
+        NULL
+    };
+    size_t i;
+
+    for (i = 0; ends[i]; i++) if (madeira_redact__name_is(s, w, b, e, ends[i], 0)) return 1;
     return 0;
 }
 
@@ -196,10 +218,11 @@ static inline size_t madeira_redact__find(const void *s, size_t w, size_t ts, si
             if (credential) *pending = 1;          /* -name= VALUE (and -name="": the next word too) */
             return te;
         }
-        if (credential || ((b > a || sep == '=') && madeira_redact__secret_shape(s, w, e + 1, end)))
+        if (credential || madeira_redact__person_name(s, w, b, e) || ((b > a || sep == '=') && madeira_redact__secret_shape(s, w, e + 1, end)))
             return e + 1;
     }
-    else if (e > b && e == end && b > a && madeira_redact__credential_name(s, w, b, e))
+    else if (e > b && e == end && b > a && (madeira_redact__credential_name(s, w, b, e) ||
+                                            madeira_redact__person_name(s, w, b, e)))
     {
         *pending = 1;                              /* -name VALUE */
         return te;
@@ -213,7 +236,8 @@ static inline size_t madeira_redact__find(const void *s, size_t w, size_t ts, si
         for (k = i + 1; k < end && madeira_redact__namechar(madeira_redact__at(s, w, k)); k++) ;
         if (k == i + 1 || k + 1 >= end || madeira_redact__at(s, w, k) != '=') continue;
         for (v = k + 1; v < end && madeira_redact__at(s, w, v) != '&'; v++) ;
-        if (madeira_redact__credential_name(s, w, i + 1, k) || madeira_redact__secret_shape(s, w, k + 1, v))
+        if (madeira_redact__credential_name(s, w, i + 1, k) || madeira_redact__person_name(s, w, i + 1, k) ||
+            madeira_redact__secret_shape(s, w, k + 1, v))
             return k + 1;
     }
     return te;

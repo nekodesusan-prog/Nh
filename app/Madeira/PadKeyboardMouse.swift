@@ -137,28 +137,35 @@ final class PadKeyboardMouse {
         if lt >= Self.triggerThreshold { down.insert("LT") }
         if rt >= Self.triggerThreshold { down.insert("RT") }
         for name in held.subtracting(down) {
-            if let a = pressedWith.removeValue(forKey: name) { act(a, down: false) }
+            if let a = pressedWith.removeValue(forKey: name) { act(a, down: false, by: name) }
         }
         for name in down.subtracting(held) {
-            if let a = bindings.buttons[name] { pressedWith[name] = a; act(a, down: true) }
+            if let a = bindings.buttons[name] { pressedWith[name] = a; act(a, down: true, by: name) }
         }
         held = down
 
         let l = Self.unit(lx, ly), r = Self.unit(rx, ry)
         if let keys = bindings.leftStick.stickKeys {
-            leftDir = Self.applyStick(from: leftDir, to: Self.sector(l.x, l.y), keys: keys, heldKeys: &leftKeys)
+            leftDir = Self.applyStick(from: leftDir, to: Self.sector(l.x, l.y), keys: keys, heldKeys: &leftKeys, by: "LS")
+        } else if SharedHolds.on, !leftKeys.isEmpty {
+            // (hunt2-shared-holds) The stick lost its keys while it was pushed (its control was deleted in the editor).
+            leftDir = Self.applyStick(from: leftDir, to: -1, keys: [], heldKeys: &leftKeys, by: "LS")
+        }
+        if SharedHolds.on, bindings.usesMouseStick, !rightKeys.isEmpty {
+            rightDir = Self.applyStick(from: rightDir, to: -1, keys: [], heldKeys: &rightKeys, by: "RS")
         }
         if let keys = bindings.rightStick.stickKeys {
-            rightDir = Self.applyStick(from: rightDir, to: Self.sector(r.x, r.y), keys: keys, heldKeys: &rightKeys)
+            rightDir = Self.applyStick(from: rightDir, to: Self.sector(r.x, r.y), keys: keys, heldKeys: &rightKeys, by: "RS")
         } else if focused {
             // Motion by the time since the last sample, unfloored: samples come from
             // the 4 ms timer and from every controller change, so StickVelocity.frame's
             // 1/240 s floor would make the cursor faster the more often the pad reports.
             let v = StickVelocity.deflect(r.x, r.y)
-            let k = InputSettings.shared.sensRel * StickVelocity.fullRate * min(dt, 1.0 / 15.0)
+            let tuning = MouseTuning.current
+            let k = InputSettings.shared.sensRel * tuning.stickSpeed * StickVelocity.fullRate * min(dt, 1.0 / 15.0)
             let f = (dx: v.x * k, dy: -v.y * k)
             if f.dx != 0 || f.dy != 0 {
-                let d = carry.add(f.dx, f.dy * bindings.mouseVertical, gain: 1)
+                let d = carry.add(f.dx, f.dy * bindings.mouseVertical * tuning.yFactor, gain: 1)
                 if d.dx != 0 || d.dy != 0 {
                     if !mouseMoving {
                         mouseMoving = true
@@ -180,11 +187,11 @@ final class PadKeyboardMouse {
     /// resigned active, the session ended, the library took the pad, or the
     /// controller disconnected.
     func releaseAll(_ why: String) {
-        for (_, a) in pressedWith { act(a, down: false) }
+        for (name, a) in pressedWith { act(a, down: false, by: name) }
         pressedWith.removeAll()
         held.removeAll()
-        for vk in leftKeys { winios_post_key(vk, 0) }
-        for vk in rightKeys { winios_post_key(vk, 0) }
+        for vk in leftKeys { SharedHolds.key(vk, false, by: "LS") }
+        for vk in rightKeys { SharedHolds.key(vk, false, by: "RS") }
         leftKeys.removeAll(); rightKeys.removeAll()
         leftDir = -1; rightDir = -1
         lastSample = 0
@@ -196,14 +203,18 @@ final class PadKeyboardMouse {
     /// Each input is released through the action it was pressed with, so a layout
     /// edit during a hold cannot leave a key down.
     private var pressedWith: [String: ControlAction] = [:]
-    private func act(_ action: ControlAction, down: Bool) {
+    private func act(_ action: ControlAction, down: Bool, by owner: String) {   // (hunt2-shared-holds)
         switch action {
         case .key(let vk):
-            winios_post_key(vk, down ? 1 : 0)
+            SharedHolds.key(vk, down, by: owner)
         case .mouseLeft:
-            winios_pointer(0, 0, down ? 0x0002 : 0x0004, 0)   // LEFTDOWN / LEFTUP
+            SharedHolds.button(down ? 0x0002 : 0x0004, down, by: owner)   // LEFTDOWN / LEFTUP
         case .mouseRight:
-            winios_pointer(0, 0, down ? 0x0008 : 0x0010, 0)   // RIGHTDOWN / RIGHTUP
+            SharedHolds.button(down ? 0x0008 : 0x0010, down, by: owner)   // RIGHTDOWN / RIGHTUP
+        case .mouseMiddle:
+            SharedHolds.button(down ? 0x0020 : 0x0040, down, by: owner)   // MIDDLEDOWN / MIDDLEUP
+        case .scrollUp, .scrollDown:
+            if down { SessionInput.pointer(0, 0, 0x0800, action.wheelDelta) }   // one notch a press
         case .keyboardToggle:
             if down { DispatchQueue.main.async { MetalBackedView.toggleKeyboard() } }
         case .none, .joystickWASD, .joystickArrows, .pad:
@@ -238,11 +249,11 @@ final class PadKeyboardMouse {
     }
     /// Release what is no longer held and press what newly is, so a held
     /// direction does not stutter while the thumb wanders inside one sector.
-    private static func applyStick(from: Int, to: Int, keys q: [Int32], heldKeys: inout [Int32]) -> Int {
+    private static func applyStick(from: Int, to: Int, keys q: [Int32], heldKeys: inout [Int32], by owner: String) -> Int {
         guard to != from else { return from }
         let old = Set(heldKeys), new = Set(sectorKeys(to, q))
-        for vk in old.subtracting(new) { winios_post_key(vk, 0) }
-        for vk in new.subtracting(old) { winios_post_key(vk, 1) }
+        for vk in old.subtracting(new) { SharedHolds.key(vk, false, by: owner) }
+        for vk in new.subtracting(old) { SharedHolds.key(vk, true, by: owner) }
         heldKeys = Array(new)
         return to
     }

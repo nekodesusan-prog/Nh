@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import SwiftUI
 import UIKit
 
 private typealias SecTaskRef = OpaquePointer
@@ -32,6 +33,14 @@ func checkAppEntitlement(_ ent: String) -> Bool {
     return false
 }
 
+/// Whether this process's entitlements can be read at all: every signed app has an
+/// application identifier. False means a missing entitlement proves nothing.
+func appEntitlementsReadable() -> Bool {
+    guard let task = _SecTaskCreateFromSelf(nil) else { return false }
+    defer { Unmanaged<CFTypeRef>.fromOpaque(UnsafeRawPointer(task)).release() }
+    return _SecTaskCopyValueForEntitlement(task, "application-identifier", nil)?.takeRetainedValue() != nil
+}
+
 struct EntitlementStatus {
     let jitAllowed: Bool
     let increasedMemory: Bool
@@ -52,12 +61,16 @@ struct EntitlementStatus {
  * ENTITLEMENT is macOS-only and never granted on iOS, so the old badge
  * built on it was permanently ✗ no matter what StikDebug did. */
 func isDebuggerAttached() -> Bool {
+    #if targetEnvironment(simulator)
+    return true
+    #else
     var info = kinfo_proc()
     var size = MemoryLayout<kinfo_proc>.stride
     var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
     let ret = sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0)
     guard ret == 0 else { return false }
     return (info.kp_proc.p_flag & P_TRACED) != 0
+    #endif
 }
 
 /// How this copy is signed, from the process's code-signing flags: whether a
@@ -67,8 +80,20 @@ struct SigningStatus {
     let flags: UInt32
     /// CS_GET_TASK_ALLOW. Unknown flags count as debuggable, so a failed query
     /// never blocks a copy that works.
-    var debuggable: Bool { !known || flags & 0x4 != 0 }
-    var debugged: Bool { known && flags & 0x1000_0000 != 0 }
+    var debuggable: Bool {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        return !known || flags & 0x4 != 0
+        #endif
+    }
+    var debugged: Bool {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        return known && flags & 0x1000_0000 != 0
+        #endif
+    }
 
     static var current: SigningStatus {
         var flags: UInt32 = 0
@@ -85,7 +110,7 @@ struct SigningStatus {
 /// says by itself which device and set-up produced it. No names, identifiers or
 /// account data: the model code, versions, sizes and switches only.
 enum DeviceDiagnostics {
-    private static func machine() -> String {
+    static func machine() -> String {
         var sysinfo = utsname()
         uname(&sysinfo)
         return withUnsafePointer(to: &sysinfo.machine) {
@@ -181,5 +206,155 @@ enum DeviceDiagnostics {
     /// At each launch: the values that change while the app runs.
     static func logLaunch() {
         LogStore.shared.log("[device] launch: \(signing()) \(addressMap()) available=\(jit_available_memory() >> 20)MB \(power())")
+    }
+}
+
+// MARK: - Memory+ is off
+
+/// (memory-plus-notice) Play on a copy signed without Apple's Increased Memory Limit says so
+/// first: iOS then gives Madeira about half the memory and a 454 GB address map, and many games
+/// close while they start. Once per app run, never after Don't Show Again, and Play goes on from
+/// it. Starts nobody tapped Play for (test runs, shortcuts, a game held for a restart) skip it.
+/// Off: env.MADEIRA_MEMORY_PLUS_NOTICE = 0.
+enum MemoryPlusNotice {
+    /// The rule alone, for the host test (tests/host/check-memory-plus-notice.py).
+    static func due(enabled: Bool, readable: Bool, increasedMemory: Bool, onMac: Bool, hidden: Bool, shownThisRun: Bool) -> Bool {
+        enabled && readable && !increasedMemory && !onMac && !hidden && !shownThisRun
+    }
+
+    /// (memory-inside-notice) A copy that runs inside another app: iOS 27 gave two of three such copies on 12 GB
+    /// iPhones 6 GB, and copies installed on their own 8 GB (28 players' logs, Dec 26 2026; one of those players
+    /// got 8 GB after installing Madeira on its own). Older iOS versions give both 6 GB. `limitMB` is what iOS
+    /// allows now, `memoryMB` what the iPhone has.
+    static func insideDue(enabled: Bool, inside: Bool, active: Bool, phone: Bool, system: Int, memoryMB: Int, limitMB: Int,
+                          hidden: Bool, shownThisRun: Bool) -> Bool {
+        enabled && inside && active && phone && system >= 27 && memoryMB >= 11000 && (5000...6400).contains(limitMB)
+            && !hidden && !shownThisRun
+    }
+
+    private static let insideHiddenKey = "madeiraMemoryInsideNoticeHidden"
+    /// Which of the two notices is up.
+    @MainActor private(set) static var isInside = false
+
+    /// env.MADEIRA_MEMORY_INSIDE_NOTICE = 0 turns it off.
+    @MainActor private static func takeInside() -> Bool {
+        let available = Memory.availableMB
+        let limit = available > 0 ? available + Memory.footprintMB : 0
+        guard insideDue(enabled: MadeiraConfig.flag("MADEIRA_MEMORY_INSIDE_NOTICE"),
+                        inside: Bundle.main.bundlePath.contains("/Documents/Applications/"),
+                        active: UIApplication.shared.applicationState == .active,   // iOS allows less in the background
+                        phone: UIDevice.current.userInterfaceIdiom == .phone,
+                        system: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+                        memoryMB: Int(ProcessInfo.processInfo.physicalMemory >> 20), limitMB: limit,
+                        hidden: UserDefaults.standard.bool(forKey: insideHiddenKey), shownThisRun: shownThisRun) else { return false }
+        shownThisRun = true
+        isInside = true
+        LogStore.shared.log("[memory-plus] this copy runs inside another app and iOS allows it \(limit) MB: notice shown before the start")
+        return true
+    }
+
+    private static let hiddenKey = "madeiraMemoryPlusNoticeHidden"
+    @MainActor private static var shownThisRun = false
+
+    /// True when Play should show the notice now; it then counts as shown.
+    @MainActor static func take() -> Bool {
+        let on = EntitlementStatus.check().increasedMemory
+        // Memory+ came on: if a later install loses it, the notice may speak again.
+        if on { UserDefaults.standard.removeObject(forKey: hiddenKey) }
+        guard due(enabled: MadeiraConfig.flag("MADEIRA_MEMORY_PLUS_NOTICE"), readable: appEntitlementsReadable(),
+                  increasedMemory: on, onMac: ProcessInfo.processInfo.isiOSAppOnMac,
+                  hidden: UserDefaults.standard.bool(forKey: hiddenKey), shownThisRun: shownThisRun) else { return takeInside() }
+        shownThisRun = true
+        isInside = false
+        LogStore.shared.log("[memory-plus] off in this copy: notice shown before the start")
+        return true
+    }
+
+    @MainActor static func hide() {
+        UserDefaults.standard.set(true, forKey: isInside ? insideHiddenKey : hiddenKey)
+        LogStore.shared.log("[memory-plus] notice turned off by the player")
+    }
+}
+
+/// The notice over the library, and the steps behind it. `held` is the game Play waits with.
+struct MemoryPlusNoticeHost: ViewModifier {
+    @Binding var held: LibraryEntry?
+    let play: (LibraryEntry) -> Void
+    @State private var steps: LibraryEntry?
+
+    func body(content: Content) -> some View {
+        content
+            .alert(MemoryPlusNotice.isInside ? L("Less Memory in This Copy") : L("Memory+ Is Off"), isPresented: Binding(get: { held != nil }, set: { if !$0 { held = nil } }), presenting: held) { entry in
+                Button(L("Play")) { start(entry) }
+                if !MemoryPlusNotice.isInside {
+                    Button(L("How to Turn It On")) {
+                        held = nil
+                        Task { @MainActor in steps = entry }
+                    }
+                }
+                Button(L("Play and Don't Show Again")) { MemoryPlusNotice.hide(); start(entry) }
+            } message: { _ in
+                Text(MemoryPlusNotice.isInside
+                     ? L("This copy of Madeira runs inside another app, and iOS gives it 6 GB of memory. Installed on its own, Madeira usually gets 8 GB on this iPhone, which big games need. A separate Madeira starts with an empty library, so keep this copy until your saves are safe.")
+                     : L("iOS gives this copy of Madeira about half the memory it could have, so many games close while they start. You can turn Memory+ on by signing Madeira again."))
+            }
+            .background { NewLookPopupLayer(shown: HuntPadPopups.on && held != nil) { held = nil } }
+            .sheet(item: $steps) { entry in
+                MemoryPlusSteps { steps = nil; start(entry) }.huntPadSheet()
+            }
+    }
+
+    private func start(_ entry: LibraryEntry) {
+        held = nil
+        Task { @MainActor in play(entry) }
+    }
+}
+
+/// How to turn Memory+ on. From SideStore's and GetMoreRam's own source (Dec 25 2026).
+struct MemoryPlusSteps: View {
+    /// Play from here, when a game is waiting.
+    let play: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    /// GetMoreRam lists the App IDs by bundle ID, the JIT helper's too: this copy's own is named.
+    static var sideStore: [String] {
+        [L("Install GetMoreRam with SideStore."),
+         L("Open GetMoreRam and sign in with the Apple Account that signs Madeira."),
+         String(format: L("In App IDs, tap Refresh, then tap exactly this one: %@"), Bundle.main.bundleIdentifier ?? "Madeira"),
+         L("Tap Add Increased Memory Limit, then Check."),
+         L("In SideStore, install Madeira's .ipa file again, over this copy. Refresh is not enough.")]
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Label(L("Don't delete Madeira first. That deletes your games and saves."), systemImage: "exclamationmark.triangle.fill")
+                }
+                Section {
+                    ForEach(Array(Self.sideStore.enumerated()), id: \.offset) { number, step in
+                        Label(step, systemImage: "\(number + 1).circle.fill")
+                    }
+                    Link(L("Get GetMoreRam"), destination: URL(string: "https://github.com/hugeBlack/GetMoreRam/releases/tag/nightly")!)
+                } header: {
+                    Text(verbatim: "SideStore")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L("If the sign-in says 503 or that the data isn't in the correct format, install GetMoreRam's current version, or wait a few hours and try again."))
+                        Text(L("GetMoreRam is made by others, not by Madeira or SideStore. It signs in to your Apple Account and can change your App IDs."))
+                    }
+                }
+                Section {
+                    Text(L("SideInstaller turns Memory+ on by itself when it installs Madeira."))
+                } header: {
+                    Text(verbatim: "SideInstaller")
+                }
+                Section { Button(L("Play Anyway"), action: play) }
+            }
+            .navigationTitle(L("Turn On Memory+")).navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(L("Close")) { dismiss() } }
+            }
+        }
     }
 }

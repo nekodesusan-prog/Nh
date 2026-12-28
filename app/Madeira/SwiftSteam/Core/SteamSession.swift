@@ -48,6 +48,22 @@ class SteamSession {
     }
     private var pendingPICSJobs: [UInt64: PICSAccumulator] = [:]
     private let licenseListBox = LicenseListBox()
+    /// The sign-in of the last logon, in memory only and until logoff(): the Keychain item cannot
+    /// be read while the device is locked, and downloads go on then.
+    private var lastSignIn: (accountName: String, refreshToken: String)?
+    /// (sign-in-locked) Off: env.MADEIRA_SIGN_IN_LOCKED = 0.
+    private static var lockedSignIn: Bool { SteamSignIn.flag("MADEIRA_SIGN_IN_LOCKED", default: true) }
+
+    /// (steam-logon-end) The connection attempt under way: its number, and what ends a logon that waits for its
+    /// answer. disconnect() takes a new number, so an attempt from before it (a sign-out, a switch to another
+    /// account) neither logs on nor changes the state. Off: env.MADEIRA_STEAM_LOGON_END = 0.
+    private var attemptNumber = 0
+    private var attemptRunning = false
+    private var endLogon: ((Error) -> Void)?
+    private static var endsLogon: Bool { MadeiraConfig.flag("MADEIRA_STEAM_LOGON_END") }
+    private func checkAttempt(_ number: Int) throws {
+        if Self.endsLogon, number != attemptNumber { throw SteamError.disconnected }
+    }
 
     /// SteamID used for pre-logon messages.
     /// Universe=Public(1), Type=Individual(1), Instance=Desktop(1), AccountID=0
@@ -63,6 +79,10 @@ class SteamSession {
         guard connectionState == .disconnected || connectionState == .reconnecting else { return }
 
         connectionState = .connecting
+        attemptNumber += 1
+        let number = attemptNumber
+        attemptRunning = true
+        defer { if number == attemptNumber { attemptRunning = false } }
 
         do {
             // Set up message and disconnect handlers
@@ -84,7 +104,8 @@ class SteamSession {
                 guard let self else { return }
                 do {
                     let list = try CMsgClientLicenseList.deserialize(from: message.body)
-                    let packageIDs = list.licenses.map { $0.packageID }
+                    // (steam-library-complete) 0x08 is an expired license, such as a free weekend that is over.
+                    let packageIDs = list.licenses.filter { !Self.completeLibrary || $0.flags & 0x08 == 0 }.map { $0.packageID }
                     SteamLog.trace("ClientLicenseList: parsed \(packageIDs.count) packages (body \(message.body.count)B, eresult=\(list.eresult))")
                     self.licenseListBox.set(packageIDs)
                 } catch {
@@ -94,6 +115,7 @@ class SteamSession {
 
             // Connect via WebSocket (wss://) — TLS handles encryption, no ChannelEncrypt needed
             try await connection.connect()
+            try checkAttempt(number)
             connectionState = .connected
 
             // Send ClientHello — required after channel encryption is established.
@@ -107,14 +129,16 @@ class SteamSession {
             SteamLog.trace("Sent ClientHello (\(helloData.count) bytes)")
 
             // Try to log in with stored tokens, retrying up to 2 different servers on timeout/redirect
-            if let tokens = SteamSignIn.credentialsForDock() {
+            if let tokens = SteamSignIn.credentialsForDock() ?? (Self.lockedSignIn ? lastSignIn : nil) {
                 var lastError: Error = SteamError.connectionTimeout
                 var loggedIn = false
                 for attempt in 1...2 {
                     do {
                         if attempt > 1 {
                             SteamLog.trace("Logon attempt \(attempt)/2 — reconnecting to different CM server")
+                            try checkAttempt(number)
                             try await connection.reconnect()
+                            try checkAttempt(number)
                             connectionState = .connected
                             let helloRetry = SteamMessageCodec.encodeClientMessage(
                                 eMsg: .clientHello,
@@ -126,7 +150,9 @@ class SteamSession {
                             SteamLog.trace("Sent ClientHello to new server (attempt \(attempt))")
                         }
                         guard !isSuspended else { throw SteamError.disconnected }
+                        try checkAttempt(number)
                         try await loginWithToken(accessToken: tokens.refreshToken, accountName: tokens.accountName)
+                        try checkAttempt(number)
                         loggedIn = true
                         break
                     } catch SteamError.connectionFailed(let reason) where reason == "TryAnotherCM" {
@@ -140,9 +166,14 @@ class SteamSession {
                 if !loggedIn {
                     throw lastError
                 }
+                lastSignIn = tokens
+            } else if Self.lockedSignIn {
+                // Connected without a logon, every request would time out until Steam closed the socket.
+                await connection.disconnect()
+                throw SteamError.authenticationFailed("Madeira could not read your Steam sign-in. Unlock this device and try again, or sign in again in Settings › Steam.")
             }
         } catch {
-            connectionState = .disconnected
+            if !Self.endsLogon || number == attemptNumber { connectionState = .disconnected }
             throw error
         }
     }
@@ -155,7 +186,8 @@ class SteamSession {
             resetIdleTimer()
             return
         }
-        guard connectionState != .connecting else {
+        // .connected is still on its way too: the socket is open, the logon has no answer yet.
+        guard connectionState != .connecting, !(Self.lockedSignIn && connectionState == .connected) else {
             // Already connecting — wait briefly for it to finish
             for _ in 0..<40 {
                 try await Task.sleep(nanoseconds: 500_000_000)
@@ -177,6 +209,11 @@ class SteamSession {
         try await licenseListBox.value(timeout: timeout)
     }
 
+    /// Packages a free-license request just granted join the license list at once.
+    func addGrantedLicenses(_ packageIDs: [UInt32]) {
+        licenseListBox.add(packageIDs)
+    }
+
     /// Reset the idle disconnect timer — called after each activity
     private func resetIdleTimer() {
         idleDisconnectTask?.cancel()
@@ -184,6 +221,8 @@ class SteamSession {
             try? await Task.sleep(nanoseconds: UInt64((self?.idleTimeout ?? 60) * 1_000_000_000))
             guard !Task.isCancelled else { return }
             guard let self, self.connectionState == .authenticated else { return }
+            // A request that still waits (Steam said it works on it) is no idle connection.
+            if Self.completeLibrary, !self.pendingJobs.isEmpty || !self.pendingPICSJobs.isEmpty { self.resetIdleTimer(); return }
             SteamLog.trace("Idle timeout — disconnecting to release the server-side session")
             await self.disconnectGracefully()
         }
@@ -284,6 +323,13 @@ class SteamSession {
                 self?.messageHandlers.removeValue(forKey: EMsg.clientLogonResponse.rawValue)
                 self?.messageHandlers.removeValue(forKey: 751)
                 self?.messageHandlers.removeValue(forKey: EMsg.clientLoggedOff.rawValue)
+                self?.endLogon = nil
+            }
+            // Only the logon that still waits may take its handlers down: they can be a later logon's by then.
+            let end: (Error) -> Void = { error in
+                guard resumeOnce.claim() else { return }
+                cleanupHandlers()
+                continuation.resume(throwing: error)
             }
 
             let handleLogonResponse: (SteamMessageCodec.IncomingMessage) -> Void = { [weak self] message in
@@ -362,6 +408,7 @@ class SteamSession {
 
             messageHandlers[EMsg.clientLogonResponse.rawValue] = handleLogonResponse
             messageHandlers[751] = handleLogonResponse  // Legacy EMsg numbering
+            endLogon = end
 
             // Also catch immediate rejection via ClientLoggedOff
             messageHandlers[EMsg.clientLoggedOff.rawValue] = { _ in
@@ -375,6 +422,7 @@ class SteamSession {
                     try await connection.send(logonData)
                     SteamLog.trace("Sent ClientLogon, waiting for response")
                 } catch {
+                    if Self.endsLogon { end(error); return }
                     cleanupHandlers()
                     resumeThrowing(error)
                 }
@@ -385,8 +433,9 @@ class SteamSession {
             // double-resume if the logon response landed at the same moment.
             Task {
                 try? await Task.sleep(nanoseconds: 20_000_000_000)
-                cleanupHandlers()
+                if !Self.endsLogon { cleanupHandlers() }
                 if resumeOnce.claim() {
+                    cleanupHandlers()
                     SteamLog.trace("ClientLogon timed out after 20s: no response from the server")
                     continuation.resume(throwing: SteamError.connectionTimeout)
                 }
@@ -402,6 +451,11 @@ class SteamSession {
         reconnectTask = nil
         idleDisconnectTask?.cancel()
         idleDisconnectTask = nil
+        if Self.endsLogon {
+            attemptNumber += 1
+            attemptRunning = false
+            endLogon?(SteamError.disconnected)
+        }
 
         // Cancel all pending jobs
         for (_, continuation) in pendingJobs {
@@ -440,11 +494,54 @@ class SteamSession {
         }
 
         disconnect()
+        lastSignIn = nil
         accountName = ""
         personaName = ""
     }
 
     // MARK: - Message Sending
+
+    /// (steam-library-complete) `env.MADEIRA_STEAM_LIBRARY_COMPLETE = 0`: an answer Steam sent only in part
+    /// counts as whole, and an expired license as a game of the account, as before.
+    nonisolated static var completeLibrary: Bool { MadeiraConfig.flag("MADEIRA_STEAM_LIBRARY_COMPLETE") }
+
+    /// (steam-job-replies) Jobs Steam said it still works on (JobHeartbeat) since their time limit last began.
+    private var jobBeats: Set<UInt64> = []
+
+    /// `env.MADEIRA_STEAM_JOB_REPLIES = 0`: any message that names a waiting request is taken as
+    /// its answer, and a Steam Cloud answer is read whatever result Steam gave it, as before.
+    static var readsJobStatus: Bool { MadeiraConfig.flag("MADEIRA_STEAM_JOB_REPLIES") }
+
+    /// What Steam says about a request that is not its answer: it is still working on it
+    /// (JobHeartbeat, 123) or will not answer it (DestJobFailed, 113). Both name the request
+    /// as an answer does. True: the message is dealt with.
+    private func handleJobStatus(_ message: SteamMessageCodec.IncomingMessage) -> Bool {
+        let job = message.header.jobidTarget
+        switch message.rawEMsg {
+        case 123:
+            if pendingJobs[job] != nil || pendingPICSJobs[job] != nil { jobBeats.insert(job) }
+            return true
+        case 113:
+            if let continuation = pendingJobs.removeValue(forKey: job) {
+                SteamLog.event("[steam-job] Steam could not run a request")
+                continuation.resume(throwing: SteamError.requestFailed)
+            } else if let acc = pendingPICSJobs.removeValue(forKey: job) {
+                SteamLog.event("[steam-job] Steam could not run an app info request")
+                acc.continuation.resume(throwing: SteamError.requestFailed)
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// A request's time limit. A JobHeartbeat for it starts the limit again, at most three times.
+    private func waitForTimeLimit(job: UInt64, _ timeout: TimeInterval) async {
+        for _ in 0..<4 {
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            guard jobBeats.remove(job) != nil else { return }
+        }
+    }
 
     /// Get a unique job ID for request/response correlation
     func nextJobID() -> UInt64 {
@@ -485,7 +582,7 @@ class SteamSession {
 
             // Timeout
             Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                await self.waitForTimeLimit(job: jobID, timeout)
                 if let cont = pendingJobs.removeValue(forKey: jobID) {
                     cont.resume(throwing: SteamError.connectionTimeout)
                 }
@@ -524,11 +621,11 @@ class SteamSession {
                 }
             }
 
-            // Timeout — return partial results if any arrived, otherwise error
+            // Timeout — an error: with parts missing, owned games and DLC would vanish from the library.
             Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                await self.waitForTimeLimit(job: jobID, timeout)
                 if let acc = pendingPICSJobs.removeValue(forKey: jobID) {
-                    if acc.messages.isEmpty {
+                    if acc.messages.isEmpty || Self.completeLibrary {
                         acc.continuation.resume(throwing: SteamError.connectionTimeout)
                     } else {
                         acc.continuation.resume(returning: acc.messages)
@@ -585,7 +682,7 @@ class SteamSession {
 
             // Timeout
             Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                await self.waitForTimeLimit(job: jobID, timeout)
                 if let cont = pendingJobs.removeValue(forKey: jobID) {
                     cont.resume(throwing: SteamError.connectionTimeout)
                 }
@@ -669,6 +766,8 @@ class SteamSession {
             return
         }
 
+        if Self.readsJobStatus, handleJobStatus(message) { return }
+
         // Accumulate multi-part PICSProductInfoResponse messages.
         // Steam sends several responses per request; pendingResponseCount counts down to 0.
         if message.rawEMsg == EMsg.clientPICSProductInfoResponse.rawValue,
@@ -681,6 +780,8 @@ class SteamSession {
                 acc.continuation.resume(returning: acc.messages)
             } else {
                 pendingPICSJobs[message.header.jobidTarget] = acc
+                // More parts follow: the time limit begins again, as after a JobHeartbeat.
+                if Self.completeLibrary { jobBeats.insert(message.header.jobidTarget) }
             }
             return
         }
@@ -805,6 +906,12 @@ class SteamSession {
 
     private func handleDisconnect(error: Error?) {
         guard connectionState != .disconnected else { return }
+        // The socket closed before Steam answered the logon (it does that after TryAnotherCM too): the attempt
+        // goes on with another server at once, instead of waiting out its 20 seconds beside a new attempt.
+        if Self.endsLogon, attemptRunning, connectionState != .authenticated {
+            endLogon?(SteamError.connectionFailed("TryAnotherCM"))
+            return
+        }
 
         let wasAuthenticated = connectionState == .authenticated
         connectionState = .reconnecting
@@ -836,6 +943,8 @@ class SteamSession {
                 try await connectAndLogin()
                 SteamLog.trace("Reconnected successfully")
             } catch {
+                // disconnect() ended this attempt: whoever called it decides what comes next.
+                if Self.endsLogon, Task.isCancelled { return }
                 SteamLog.trace("Reconnection failed: \(error)")
                 if reconnectAttempts < maxReconnectAttempts {
                     attemptReconnect()

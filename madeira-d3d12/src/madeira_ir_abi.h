@@ -1,3 +1,5 @@
+/* Portions copyright 2026 thebcd69 (BCD): code taken from https://github.com/thebcd69/bcd-games
+ * under GPL-3.0-or-later and modified for Madeira in October and November 2026. See THIRD-PARTY-NOTICES.md. */
 /* Shared ABI between the ARM64EC D3D12 runtime and the native shader-converter
  * service, crossed exactly once per pipeline creation via winemetal's unix call.
  *
@@ -164,7 +166,7 @@ struct madeira_ir_convert_args {
     uint64_t num_params;        /* in */
     uint64_t ranges;            /* in: const struct madeira_ir_root_range * */
     uint64_t num_ranges;        /* in */
-    uint64_t root_flags;        /* in: reserved, must be 0 */
+    uint64_t root_flags;        /* in: D3D12 root-signature flags; only 0x400 / 0x800 (heap directly indexed) are sent and read (ml-erE056) */
 
     uint32_t target_os;         /* in: madeira_ir_os */
     uint32_t gpu_family;        /* in: IRGPUFamily, chosen from the real device */
@@ -353,5 +355,8 @@ struct madeira_ir_vs_input {
     char name[60];              /* the converter's name for the input */
     uint32_t attribute;         /* Metal vertex attribute index */
 };
+/* d3d12-rgb10a2-uint: set in madeira_ir_vs_input.attribute when the shader was rewritten to unpack this input itself, so
+ * the vertex descriptor must hand it the raw 32 bits (MTLVertexFormatUInt). */
+#define MADEIRA_IR_VSIN_RGB10A2_UINT 0x10000u
 
 #endif /* MADEIRA_IR_ABI_H */

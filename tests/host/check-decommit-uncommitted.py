@@ -55,7 +55,7 @@ require('if ((char *)base < host_start) ios_decommit_zero_committed( base, host_
         'both partial host-page edges go through ios_decommit_zero_committed')
 require('size_t zeroed = ios_decommit_zero_committed( base, (char *)base + size );' in decommit,
         'a range inside one host page goes through ios_decommit_zero_committed')
-require('if (get_page_vprot( base ) & VPROT_COMMITTED)\n            {\n                dc_verify = base;' in decommit,
+require('if ((get_page_vprot( base ) & VPROT_COMMITTED) &&\n                (!ios_decommit_guard_on() || (get_unix_prot( get_host_page_vprot( base )) & PROT_READ)))\n            {\n                dc_verify = base;' in decommit,
         'the single-host-page read-back runs only when the first guest page was committed (and zeroed)')
 require(decommit.rindex('ios_decommit_zero_committed(') < decommit.index('set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );'),
         'VPROT_COMMITTED is cleared only after the zeroing has read it')
@@ -82,6 +82,15 @@ static const size_t page_size = 0x1000;
 static char *region;
 static size_t host;                   /* host page: 16 KB, or the real page size if larger */
 static BYTE vprot[NPAGES];
+
+/* [decommit-zero-prot] stand-ins: the host page is `host`; every page counts as writable here,
+ * so the unlock path is not taken and the zeroing is checked as before. */
+#define host_page_size host
+#define host_page_mask (host - 1)
+static int ios_decommit_zero_prot_on( void ) { return 1; }
+static int ios_range_writable( const void *addr, size_t size ) { (void)addr; (void)size; return 1; }
+static void mprotect_range( void *base, size_t size, BYTE set, BYTE clear ) { (void)base; (void)size; (void)set; (void)clear; }
+static BYTE get_host_page_vprot( const void *addr ) { (void)addr; return 0; }
 
 static BYTE get_page_vprot( const void *addr )
 {

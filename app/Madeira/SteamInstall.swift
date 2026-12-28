@@ -64,6 +64,34 @@ enum SteamInstallFiles {
         return Set(keys.prefix(512).compactMap { Int($0) })
     }
 
+    /// (steam-download-safe) Off: env.MADEIRA_STEAM_DOWNLOAD_SAFE = 0.
+    nonisolated static var downloadSafe: Bool { SteamSignIn.flag("MADEIRA_STEAM_DOWNLOAD_SAFE", default: true) }
+    /// (steam-download-safe) An update removes the files the new build dropped. Off: env.MADEIRA_STEAM_REMOVE_DROPPED = 0.
+    nonisolated static var removesDropped: Bool { SteamSignIn.flag("MADEIRA_STEAM_REMOVE_DROPPED", default: true) }
+    /// (steam-download-safe) Off by default: no run has shown yet that Valve's client accepts it. On: env.MADEIRA_STEAM_KEEP_OWNER_RECORD = 1.
+    nonisolated static var keepsOwnerRecord: Bool { SteamSignIn.flag("MADEIRA_STEAM_KEEP_OWNER_RECORD", default: false) }
+
+    /// Whether files in this folder can have holes (APFS). exFAT writes every byte.
+    nonisolated static func sparseFiles(_ folder: URL) -> Bool {
+        #if canImport(Darwin)
+        var info = statfs()
+        guard statfs(folder.path, &info) == 0 else { return false }
+        return withUnsafeBytes(of: &info.f_fstypename) { $0.starts(with: Array("apfs".utf8)) }
+        #else
+        return false
+        #endif
+    }
+
+    /// The manifest of each depot the install record holds as its own.
+    static func manifests(appID: Int, steamApps: URL) -> [UInt32: UInt64] {
+        guard let state = record(appID: appID, steamApps: steamApps) else { return [:] }
+        var found: [UInt32: UInt64] = [:]
+        for (key, depot) in (state["InstalledDepots"]?.fields ?? [:]).prefix(512) {
+            if let id = UInt32(key), let gid = depot["manifest"]?.string.flatMap({ UInt64($0) }) { found[id] = gid }
+        }
+        return found
+    }
+
     /// The DLC the install record holds: each `InstalledDepots` entry with a
     /// `dlcappid` (written by Madeira's downloads and by Valve's client), by DLC
     /// app, with the bytes its depots take when the record states them.
@@ -89,7 +117,11 @@ enum SteamInstallFiles {
     /// resume journal and the records of the apps that own its shared depots
     /// (those describe the same folder). Only paths strictly inside
     /// `steamApps/common` are removed.
-    nonisolated static func delete(appID: Int, folderName: String, steamApps: URL) throws {
+    /// (steam-owner-record) An owner record stays while another installed game lends depots from that owner
+    /// (`libraries`: the Steam libraries to look in besides this one), and while the owner is a game with depots of
+    /// its own. Off: env.MADEIRA_STEAM_OWNER_RECORD = 0.
+    nonisolated static func delete(appID: Int, folderName: String, steamApps: URL, keepShared: Bool = true,
+                                   libraries: [URL] = []) throws {
         guard appID > 0, appID <= Int(UInt32.max), folderName == safeFolderName(folderName) else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
@@ -119,6 +151,7 @@ enum SteamInstallFiles {
         let journal = try target("downloading/\(appID)")
         let recordURL = try target("appmanifest_\(appID).acf")
         var shared: [URL] = []
+        var trimmed: [(url: URL, depots: Set<String>)] = []
         if let state = record(appID: appID, steamApps: root) {
             for (_, owner) in (state["SharedDepots"]?.fields ?? [:]).sorted(by: { $0.key < $1.key }).prefix(64) {
                 guard let ownerID = owner.string.flatMap({ Int($0) }), ownerID > 0, ownerID != appID else { continue }
@@ -127,16 +160,87 @@ enum SteamInstallFiles {
                       let dir = ownerState["installdir"]?.string else { continue }
                 let mine = Set((state["SharedDepots"]?.fields ?? [:]).filter { $0.value.string == owner.string }.map { $0.key })
                 let held = Set((ownerState["InstalledDepots"]?.fields ?? [:]).keys)
+                if keepsOwnerRecords {
+                    guard !shared.contains(ownerURL), !trimmed.contains(where: { $0.url == ownerURL }) else { continue }
+                    let others = lentDepots(owner: ownerID, except: appID, libraries: [root] + libraries)
+                    // Depots nobody lends: the owner is installed as a game itself (Half-Life beside its expansions).
+                    guard held.isSubset(of: mine.union(others)) else { continue }
+                    if others.isEmpty { shared.append(ownerURL) }
+                    else if held.isSubset(of: mine) || dir.caseInsensitiveCompare(folderName) == .orderedSame {
+                        trimmed.append((ownerURL, mine.subtracting(others)))
+                    }
+                    continue
+                }
                 guard dir.caseInsensitiveCompare(folderName) == .orderedSame || held.isSubset(of: mine) else { continue }
                 shared.append(ownerURL)
             }
         }
+        // (steam-shared-folder) Two Steam games can name the same install folder: it stays while another game's record
+        // names it. Off: env.MADEIRA_STEAM_SHARED_FOLDER = 0 (it goes, as before).
+        var payload = [folder]
+        if keepShared {
+            let going = Set((shared + [recordURL]).map(\.lastPathComponent))
+            for name in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] {
+                guard name.hasPrefix("appmanifest_"), name.hasSuffix(".acf"), !going.contains(name),
+                      let other = Int(name.dropFirst("appmanifest_".count).dropLast(4)),
+                      let dir = record(appID: other, steamApps: root)?["installdir"]?.string,
+                      dir.caseInsensitiveCompare(folderName) == .orderedSame else { continue }
+                NSLog("[steam-uninstall] app %d: the folder is app %d's too, kept", appID, other)
+                payload = []
+            }
+        }
         // Missing targets are already removed; every other I/O failure is real.
         // Keep the primary install record until all payload/journal work succeeds.
-        for url in [folder, journal] + shared + [recordURL] {
+        for url in payload + [journal] + shared + [recordURL] {
             do { try fm.removeItem(at: url) }
             catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError { }
         }
+        // What only this game lent leaves the owner's record: with it, the owner would count as an installed game.
+        for owner in trimmed { dropDepots(owner.depots, from: owner.url) }
+    }
+
+    nonisolated static var keepsOwnerRecords: Bool { SteamSignIn.flag("MADEIRA_STEAM_OWNER_RECORD", default: true) }
+
+    /// The depots that installed games other than `except` lend from the owner app, by their `SharedDepots`.
+    nonisolated private static func lentDepots(owner: Int, except appID: Int, libraries: [URL]) -> Set<String> {
+        var lent = Set<String>()
+        for library in Set(libraries.map { $0.resolvingSymlinksInPath().standardizedFileURL }) {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: library.path)) ?? [] {
+                guard name.hasPrefix("appmanifest_"), name.hasSuffix(".acf"),
+                      let other = Int(name.dropFirst("appmanifest_".count).dropLast(4)), other != appID, other != owner,
+                      let state = record(appID: other, steamApps: library) else { continue }
+                for (depot, from) in state["SharedDepots"]?.fields ?? [:] where from.string == String(owner) { lent.insert(depot) }
+            }
+        }
+        return lent
+    }
+
+    /// Takes depots out of a record's `InstalledDepots`, leaving every other line as it is. A record that
+    /// is not in the layout Valve's client and Madeira write is left alone.
+    nonisolated private static func dropDepots(_ depots: Set<String>, from url: URL) {
+        guard !depots.isEmpty, let data = try? Data(contentsOf: url), data.count <= 1 << 20,
+              let text = String(data: data, encoding: .utf8) else { return }
+        func fields(_ text: String) -> Set<String>? {
+            guard var parser = try? SteamKeyValues(Data(text.utf8)), let root = try? parser.read(),
+                  let state = root["AppState"] else { return nil }
+            return Set((state["InstalledDepots"]?.fields ?? [:]).keys)
+        }
+        var kept: [String] = [], depth = 0, inside = false, skipping = false
+        for line in text.components(separatedBy: "\n") {
+            let word = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if depth == 1, word.lowercased() == "\"installeddepots\"" { inside = true }
+            if inside, depth == 2, word.hasPrefix("\""), depots.contains(word.trimmingCharacters(in: CharacterSet(charactersIn: "\""))) { skipping = true }
+            if !skipping { kept.append(line) }
+            if word == "{" { depth += 1 }
+            if word == "}" {
+                depth -= 1
+                if depth == 2 { skipping = false }
+                if depth == 1 { inside = false }
+            }
+        }
+        let result = kept.joined(separator: "\n")
+        guard let before = fields(text), let after = fields(result), after == before.subtracting(depots) else { return }
+        try? result.write(to: url, atomically: true, encoding: .utf8)
     }
 
     /// Validates a manifest path and folds directory spelling to the first
@@ -167,6 +271,63 @@ enum SteamInstallFiles {
         guard !cleaned.isEmpty, cleaned != ".", cleaned != "..", !cleaned.contains(":"),
               !cleaned.unicodeScalars.contains(where: { $0.value < 0x20 }) else { return "app" }
         return cleaned
+    }
+
+    /// What the install check found: the record says `recorded` bytes are installed,
+    /// the game's folder holds `found`.
+    struct InstallShortfall: Equatable, Sendable {
+        let recorded: Int64
+        let found: Int64
+        var missing: Int64 { recorded - found }
+    }
+
+    /// The install check's answer (steam-install-check-2).
+    enum InstallCheck: Equatable, Sendable {
+        /// No large gap, or nothing to check (no record, or under 2 GB recorded).
+        case fine
+        /// The folder holds far less than the record says. A missing or empty folder counts as 0 bytes.
+        case short(InstallShortfall)
+        /// The check could not be finished (walk too long, folder unreadable); the reason is for the log.
+        case notChecked(String)
+    }
+
+    /// Whether an install record says far more than the folder holds (a game copied
+    /// from a PC while Steam was updating it, an unfinished copy, files removed by
+    /// hand). Compares the record's `SizeOnDisk` with the file sizes under
+    /// `common/<installDir>`. Reports only a large gap (the folder holds under 70 % of
+    /// the recorded bytes AND at least 1 GB is missing), so ordinary differences
+    /// (compression, skipped optional depots, a few removed files) never warn.
+    /// A folder that does not exist, or holds no files, counts as 0 bytes found.
+    /// `.notChecked` when the walk passes `maxEntries` / `maxSeconds` or the folder
+    /// cannot be read. Read-only; walks the drive, so call it off the main actor.
+    /// Switch off: `env.MADEIRA_INSTALL_CHECK = 0`.
+    nonisolated static func installCheck(appID: Int, installDir: String, steamApps: URL,
+                                         maxEntries: Int = 300_000, maxSeconds: Double = 2) -> InstallCheck {
+        guard let recorded = sizeOnDisk(appID: appID, steamApps: steamApps), recorded >= 2 << 30 else { return .fine }
+        let folder = steamApps.appendingPathComponent("common", isDirectory: true)
+            .appendingPathComponent(safeFolderName(installDir), isDirectory: true)
+        var isDir: ObjCBool = false
+        var found: Int64 = 0
+        if FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDir) {
+            guard isDir.boolValue else { return .notChecked("common/\(installDir) is not a folder") }
+            guard let walker = FileManager.default.enumerator(
+                at: folder, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                options: [], errorHandler: { _, _ in true }) else { return .notChecked("folder unreadable") }
+            let start = Date()
+            var entries = 0
+            for case let url as URL in walker {
+                entries += 1
+                if entries > maxEntries { return .notChecked("walk stopped at \(maxEntries) entries") }
+                if Date().timeIntervalSince(start) > maxSeconds {
+                    return .notChecked("walk stopped after \(Int(maxSeconds)) s (\(entries) entries)")
+                }
+                guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                      values.isRegularFile == true, let size = values.fileSize else { continue }
+                found += Int64(size)
+            }
+        }
+        guard found < recorded * 7 / 10, recorded - found >= 1 << 30 else { return .fine }
+        return .short(InstallShortfall(recorded: recorded, found: found))
     }
 
     /// The `AppState` block of `appmanifest_<appid>.acf` when the file is

@@ -17,6 +17,7 @@ main = r'''
 import Foundation
 
 var failures = 0
+enum SteamSignIn { static func flag(_ name: String, default fallback: Bool) -> Bool { fallback } }
 func check(_ ok: Bool, _ label: String) {
     print((ok ? "PASS: " : "FAIL: ") + label)
     if !ok { failures += 1 }
@@ -111,6 +112,30 @@ check(folders["0"]?["apps"]?["9000"]?.string == "42" && folders["0"]?["label"]?.
 check(folders["2"]?.string == "D:\\OldLibrary" && value["othermetadata"]?.string == "keep",
       "legacy paths and unrelated metadata are kept")
 check(try ExternalSteamLibraries.add(paths: paths, to: updated) == updated, "repeat updates do not duplicate paths")
+// A leftover entry for the top of a drive (C:\External\steam) sits above the drive's real
+// library (C:\External\steam\SteamLibrary): it is replaced, other entries stay (code 41 fix).
+let leftover = Data(#"""
+"libraryfolders" {
+    "0" { "path" "C:\\Program Files (x86)\\Steam" "apps" { "228980" "1" } }
+    "1" { "path" "C:\\External\\steam" "contentid" "18" "apps" { } }
+    "2" { "path" "C:\\External\\SteamUSB\\SteamLibrary" "apps" { } }
+    "3" { "path" "C:\\Games" "apps" { } }
+}
+"""#.utf8)
+let drivePaths = ["Program Files (x86)/Steam", "External/steam/SteamLibrary"]
+var pruned = try SteamKeyValues(try ExternalSteamLibraries.add(paths: drivePaths, to: leftover))
+let prunedPaths = Set(try pruned.read()["libraryfolders"]!.fields.values.compactMap { $0["path"]?.string?.lowercased() })
+check(prunedPaths == ["c:\\program files (x86)\\steam", "c:\\external\\steam\\steamlibrary", "c:\\external\\steamusb\\steamlibrary", "c:\\games"],
+      "a leftover drive entry above the library is replaced by the library")
+var kept = try SteamKeyValues(try ExternalSteamLibraries.add(paths: drivePaths, to: leftover, pruneParents: false))
+check(try kept.read()["libraryfolders"]!.fields.count == 5, "pruneParents false keeps the leftover entry")
+check(ExternalSteamLibraries.staleParents(of: [#"C:\External\steam"#, #"C:\External\steam\SteamLibrary"#],
+                                          in: [#"C:\External\steam\"#]).isEmpty,
+      "an entry that is itself a library being added stays")
+check(ExternalSteamLibraries.staleParents(of: [#"C:\Games\Steam\SteamLibrary"#], in: [#"C:\Games\Steam"#]).isEmpty,
+      "entries outside C:\\External are never removed")
+check(ExternalSteamLibraries.staleParents(of: [#"C:\External\steam2\SteamLibrary"#], in: [#"C:\External\steam"#]).isEmpty,
+      "a sibling folder whose name starts the same is not a parent")
 for bad in ["\"libraryfolders\" {", "\"libraryfolders\" \"bad\"", "\"unrelated\" \"x\""] {
     rejects("invalid library metadata is not replaced") { _ = try ExternalSteamLibraries.add(paths: paths, to: Data(bad.utf8)) }
 }
@@ -135,6 +160,17 @@ try fm.removeItem(at: apps.appendingPathComponent("downloading"))
 try SteamInstallFiles.delete(appID: 9000, folderName: "Game", steamApps: apps)
 check(!fm.fileExists(atPath: manifest.path) && !fm.fileExists(atPath: apps.appendingPathComponent("common/Game").path),
       "successful uninstall removes payload and record")
+// (steam-shared-folder) another game's record names the same folder, in another spelling
+func acf(_ id: Int, _ dir: String) { try! Data("\"AppState\"\n{\n\t\"appid\"\t\"\(id)\"\n\t\"installdir\"\t\"\(dir)\"\n}\n".utf8).write(to: apps.appendingPathComponent("appmanifest_\(id).acf")) }
+func sharedGame() { acf(9000, "Game"); acf(9100, "GAME"); acf(9200, "Other"); try! FileManager.default.createDirectory(at: apps.appendingPathComponent("common/Game"), withIntermediateDirectories: true)
+    try! Data("s".utf8).write(to: apps.appendingPathComponent("common/Game/save.dat")) }
+func there(_ p: String) -> Bool { FileManager.default.fileExists(atPath: apps.appendingPathComponent(p).path) }
+sharedGame(); try SteamInstallFiles.delete(appID: 9000, folderName: "Game", steamApps: apps)
+check(there("common/Game/save.dat") && !there("appmanifest_9000.acf") && there("appmanifest_9100.acf"), "uninstall keeps a folder another game uses")
+try SteamInstallFiles.delete(appID: 9100, folderName: "Game", steamApps: apps)
+check(!there("common/Game") && there("appmanifest_9200.acf"), "the last game of a folder takes it along")
+sharedGame(); try SteamInstallFiles.delete(appID: 9000, folderName: "Game", steamApps: apps, keepShared: false)
+check(!there("common/Game"), "off: the folder goes, as before")
 rejects("uninstall rejects an unavailable library") { try SteamInstallFiles.delete(appID: 9000, folderName: "Game", steamApps: tmp.appendingPathComponent("offline")) }
 rejects("uninstall rejects a folder traversal") { try SteamInstallFiles.delete(appID: 9000, folderName: "../other", steamApps: apps) }
 exit(failures == 0 ? 0 : 1)

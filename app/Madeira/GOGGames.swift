@@ -64,6 +64,8 @@ struct GOGGamesSection: View {
     @ObservedObject private var library = LibraryModel.shared
     @AppStorage("madeiraLibraryHideGOG") private var hidden = false
     @AppStorage("madeiraGOGShowUninstalled") private var showUninstalled = true
+    /// (new-look) The store's page lists games to install first; the installed ones fold away under them (closed at first).
+    @AppStorage("madeiraNewLookGOGShowInstalled") private var showInstalled = false
     /// In the zoomable grid the section sits in a collection view cell: the grid's page attaches GOGSheets (LibraryGridPage.swift).
     var inGrid = false
     @ObservedObject private var sheets = LibraryStoreSheets.shared
@@ -72,6 +74,10 @@ struct GOGGamesSection: View {
         let items = GOGGamesRules.items(gog, search: search)
         let mine = items.filter { $0.installed != nil || gog.downloads[$0.id] != nil }
         let others = items.filter { $0.installed == nil && gog.downloads[$0.id] == nil }
+        // (new-look) Games to install come first (the Library tab already has the installed ones): what is
+        // downloading stays on top, the installed games go under Not installed in a group that starts closed.
+        let top = mine.filter { gog.downloads[$0.id] != nil }
+        let folded = mine.filter { gog.downloads[$0.id] == nil }
         let collapsible = SteamGamesSection.collapsible
         VStack(alignment: .leading, spacing: 14) {
             LibrarySectionHeader(title: "GOG", count: mine.count, collapsed: collapsible ? $hidden : nil) {
@@ -81,15 +87,15 @@ struct GOGGamesSection: View {
                 if !gog.signedIn {
                     GOGSignInCard { sheets.gogSignIn = true }
                 }
-                if !mine.isEmpty {
-                    LibraryCells(items: mine, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
-                } else if gog.signedIn && !gog.refreshing && others.isEmpty && search.isEmpty {
+                if !top.isEmpty {
+                    LibraryCells(items: top, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
+                } else if gog.signedIn && !gog.refreshing && others.isEmpty && folded.isEmpty && search.isEmpty {
                     Text(gog.libraryUpdated == nil ? "Pull down to load your GOG library."
                          : "No Windows games were found in this GOG library.").foregroundStyle(.secondary)
                 }
                 if gog.signedIn && !others.isEmpty {
                     Button {
-                        withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.2)) { showUninstalled.toggle() }
+                        var instant = Transaction(); instant.disablesAnimations = true; withTransaction(instant) { showUninstalled.toggle() }   // at once (the maintainer, Nov 7)
                     } label: {
                         HStack {
                             Text("Not installed").font(.headline)
@@ -100,8 +106,17 @@ struct GOGGamesSection: View {
                         }.contentShape(Rectangle()).frame(minHeight: 44)
                     }.buttonStyle(.plain)
                         .accessibilityValue(showUninstalled ? "Shown" : "Hidden")
+                        .padItem("gog-not-installed", cornerRadius: 16) { showUninstalled.toggle() }
                     if showUninstalled {
                         LibraryCells(items: others, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
+                    }
+                }
+                if !folded.isEmpty {
+                    // Nothing to install or download: the installed games just show, with a plain title.
+                    let only = top.isEmpty && !(gog.signedIn && !others.isEmpty)
+                    NewLookInstalledHeader(id: "gog-installed", count: folded.count, open: only ? nil : $showInstalled)
+                    if only || showInstalled {
+                        LibraryCells(items: folded, layout: layout, width: width) { item, list, dense in cell(item, list: list, dense: dense) }
                     }
                 }
             }
@@ -117,7 +132,7 @@ struct GOGGamesSection: View {
                 sheets.gogGame = .init(id: item.id)
             }
         } label: { GOGGameCell(item: item, list: list, dense: dense) }
-            .libraryCardButtonStyle(grid: !list)
+            .libraryCardButtonStyle(grid: !list, pad: "gog:\(item.id)")
     }
 }
 
@@ -143,7 +158,8 @@ struct GOGSheets: ViewModifier {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { open(entry) }
                 }
             }
-            .sheet(isPresented: $sheets.gogSignIn) { GOGSignInView() }
+            .sheet(isPresented: $sheets.gogSignIn) { GOGSignInView().storePadSheet() }
+            .storeAsk(gog.error != nil) { gog.error = nil }
             .alert("GOG", isPresented: Binding(get: { gog.error != nil }, set: { if !$0 { gog.error = nil } })) {
                 Button("OK", role: .cancel) { gog.error = nil }
             } message: { Text(gog.error ?? "") }
@@ -170,6 +186,7 @@ struct GOGSignInCard: View {
             }.padding(14)
                 .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
         }.buttonStyle(.plain)
+            .padItem("signin:gog", cornerRadius: 16, press: signIn)
     }
 }
 
@@ -180,6 +197,9 @@ struct GOGGameArtwork: View {
     var body: some View {
         if let entry = library.entries.first(where: { $0.gogProductID == item.id }), entry.coverFile != nil {
             LibraryArtwork(entry: entry)
+        } else if LibraryCachedArtwork.enabled {
+            // Downsampled, kept in memory and on disk (LibraryCoverCache.swift).
+            LibraryCachedArtwork(source: .store("gog", "\(item.id)", item.cover))
         } else {
             GeometryReader { geometry in
                 ZStack {
@@ -348,6 +368,7 @@ struct GOGGameSheet: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text(item.title).font(.title2.bold())
                                 primaryAction(item)
+                                    .padSheet { primaryPress(item)?() }
                             }
                         }.padding(.vertical, 24)
                     }
@@ -355,6 +376,7 @@ struct GOGGameSheet: View {
                         Section("Download") {
                             GOGDownloadStatus(download: download)
                             Button("Cancel download", role: .destructive) { confirmCancel = true }
+                                .storeAsk(confirmCancel) { confirmCancel = false }
                             if case .failed = download.state {
                                 Text("Finished files are kept. Try again to continue where it stopped.")
                                     .font(.caption).foregroundStyle(.secondary)
@@ -404,7 +426,7 @@ struct GOGGameSheet: View {
             case .paused:
                 Button { gog.install(productID) } label: { steamActionLabel("Resume", symbol: "arrow.down.circle.fill") }.buttonStyle(.borderedProminent)
             case .failed:
-                Button { gog.install(productID) } label: { steamActionLabel("Try again", symbol: "arrow.clockwise") }.buttonStyle(.borderedProminent)
+                Button { gog.install(productID) } label: { steamActionLabel("Try Again", symbol: "arrow.clockwise") }.buttonStyle(.borderedProminent)
             }
         } else if let installed = item.installed {
             Button {
@@ -418,6 +440,25 @@ struct GOGGameSheet: View {
                 steamActionLabel(gog.hasPartialDownload(productID) ? "Resume download" : "Install", symbol: "arrow.down.circle.fill")
             }.buttonStyle(.borderedProminent).disabled(!gog.signedIn)
         }
+    }
+
+    /// What A on a controller does on this sheet (PadHighlight.swift): the same as the button above.
+    private func primaryPress(_ item: GOGItem) -> (() -> Void)? {
+        if let download = gog.downloads[productID] {
+            switch download.state {
+            case .active, .queued:
+                return { gog.pause(productID) }
+            case .paused:
+                return { gog.install(productID) }
+            case .failed:
+                return { gog.install(productID) }
+            }
+        } else if let installed = item.installed {
+            return { let entry = LibraryModel.shared.gogEntry(installed); dismiss(); open(entry) }
+        } else if item.owned != nil {
+            return gog.signedIn ? { gog.install(productID) } : nil
+        }
+        return nil
     }
 }
 
@@ -464,6 +505,7 @@ struct GOGEntrySection: View {
     /// The game was uninstalled: the page closes without saving.
     var uninstalled: () -> Void
     @ObservedObject private var gog = GOGLibrary.shared
+    @ObservedObject private var cloud = GOGCloud.shared
     @State private var confirmUninstall = false
     /// The programs the game can start with (GOGLibrary.programChoices), read when the page opens.
     @State private var programs: [GOGLibrary.ProgramChoice] = []
@@ -480,16 +522,18 @@ struct GOGEntrySection: View {
             if let download {
                 GOGDownloadStatus(download: download)
                 switch download.state {
-                case .active, .queued: Button("Pause download") { gog.pause(id) }
-                case .paused, .failed: Button("Resume download") { gog.install(id) }
+                case .active, .queued: Button("Pause download") { gog.pause(id) }.padRow("gog-pause-download") { gog.pause(id) }
+                case .paused, .failed: Button("Resume download") { gog.install(id) }.padRow("gog-resume-download") { gog.install(id) }
                 }
             } else if gog.updateAvailable(id) {
                 Button { gog.install(id) } label: { Label("Update available — download", systemImage: "arrow.down.circle") }
                     .disabled(!gog.signedIn)
+                    .padRow("gog-update-available-downloa", when: !(!gog.signedIn)) { gog.install(id) }
             }
             if download == nil, record != nil {
                 Button { gog.repair(id) } label: { Label("Repair installed files", systemImage: "arrow.triangle.2.circlepath") }
                     .disabled(!gog.signedIn)
+                    .padRow("gog-repair-installed-files", when: !(!gog.signedIn)) { gog.repair(id) }
                 Text("Checks every installed file against GOG's current build and downloads what is missing or changed.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -498,9 +542,12 @@ struct GOGEntrySection: View {
                 LabeledContent("Language", value: record.language == "*" ? "Default" : record.language)
                 if !record.dlc.isEmpty { LabeledContent("DLC installed", value: "\(record.dlc.count)") }
                 if programs.count > 1, download == nil {
-                    Picker("Program", selection: Binding(get: { record.launchExe.lowercased() }, set: { pick($0, id: id) })) {
+                    let program = Binding(get: { record.launchExe.lowercased() }, set: { pick($0, id: id) })
+                    Picker("Program", selection: program) {
                         ForEach(programs) { Text($0.name).tag($0.id) }
                     }
+                    .padPicker("gog-program", program, programs.map { $0.id })
+
                     Text("Which program Play starts. Pick the game itself when its launcher closes without starting it.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -511,12 +558,15 @@ struct GOGEntrySection: View {
             }
             LabeledContent("Product ID", value: id)
             if record != nil, download == nil {
-                Button("Uninstall", role: .destructive) { confirmUninstall = true }
+                // Not while saves sync: the uninstall would be refused (GOGLibrary.uninstall).
+                Button("Uninstall", role: .destructive) { confirmUninstall = true }.disabled(cloud.isBusy)
+                    .storeAsk(confirmUninstall) { confirmUninstall = false }
+                    .padRow("gog-uninstall", when: !cloud.isBusy) { confirmUninstall = true }
             }
         } header: {
             Text("GOG")
         } footer: {
-            Text("The game starts its own program in Wine, as GOG Galaxy would. Madeira stands in for GOG Galaxy while the game runs, so a game that uses Galaxy gets its achievements and stats. Galaxy cloud saves are not available yet.")
+            Text("The game starts its own program in Wine, as GOG Galaxy would. Madeira stands in for GOG Galaxy while the game runs, so a game that uses Galaxy gets its achievements and stats.")
         }
         .task(id: id) {
             if let record = gog.installed[id] {
@@ -529,7 +579,7 @@ struct GOGEntrySection: View {
                             isPresented: $confirmUninstall, titleVisibility: .visible) {
             Button("Uninstall", role: .destructive) {
                 gog.uninstall(id)
-                uninstalled()
+                if gog.installed[id] == nil { uninstalled() }
             }
         }
     }
@@ -540,7 +590,9 @@ struct GOGEntrySection: View {
         guard let previous = gog.installed[id], let choice = programs.first(where: { $0.id == key }) else { return }
         gog.chooseProgram(id, choice)
         guard let updated = gog.installed[id] else { return }
+        let before = entry.windowsPath
         entry.relativePath = updated.programPath
+        LibraryPrefs.follow(from: before, to: entry.windowsPath)
         if entry.arguments == previous.arguments { entry.arguments = updated.arguments }
         if entry.workingDirectory == previous.workingWindowsPath { entry.workingDirectory = updated.workingWindowsPath }
         if let inspected = try? LibraryModel.inspect(GOGLibrary.drive.appendingPathComponent(updated.programPath)) {
@@ -561,9 +613,13 @@ struct GOGSettingsSection: View {
         Section {
             if gog.signedIn {
                 LabeledContent("Signed in as", value: gog.accountName ?? "GOG account")
+                GOGCloudSettingRows()
                 Button("Sign out of GOG", role: .destructive) { confirmSignOut = true }
+                    .storeAsk(confirmSignOut) { confirmSignOut = false }
+                    .padRow("gog-sign-out") { confirmSignOut = true }
             } else {
                 Button { open(.gogSignIn) } label: { Label("Sign in to GOG", systemImage: "person.crop.circle.badge.plus") }
+                    .padRow("gog-sign-in") { open(.gogSignIn) }
             }
         } header: {
             Text("GOG")
@@ -624,6 +680,7 @@ struct GOGSignInView: View {
                     }
                 }
             }
+            .storeAsk(pasting) { pasting = false }
             .alert("Sign in with an address", isPresented: $pasting) {
                 TextField("https://embed.gog.com/on_login_success?…", text: $pasted).autocorrectionDisabled().textInputAutocapitalization(.never)
                 Button("Sign in") { submit(pasted) }
@@ -631,6 +688,7 @@ struct GOGSignInView: View {
             } message: {
                 Text("Open the login page in Safari and sign in. GOG then opens a page whose address starts with embed.gog.com/on_login_success. Copy that whole address and paste it here.")
             }
+            .storeAsk(failure != nil) { failure = nil }
             .alert("GOG", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
                 Button("OK", role: .cancel) { failure = nil; reload += 1 }
             } message: { Text(failure ?? "") }

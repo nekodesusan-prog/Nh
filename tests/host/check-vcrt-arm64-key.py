@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Ported from a community host check; anchors are the merged engine code's.
+# Portions copyright 2026 thebcd69 (BCD): code taken from https://github.com/thebcd69/bcd-games
+# under GPL-3.0-or-later and modified for Madeira in October and November 2026. See THIRD-PARTY-NOTICES.md.
 """env.MADEIRA_VCRT_ARM64_KEY, the volatile ARM64 Visual C++ redistributable marker
 (build/ntdll-unix/server_ios.c, ios_vcrt_arm64_key_publish); no Wine runs.
 
@@ -16,7 +17,7 @@ when they or a C compiler are missing.
    as off unless set (the function returns before touching the registry).
 2. The function (server_ios.c from ios_vcrt_sz to its end, with ios_hw_key) compiled against a
    fake registry with Wine 11's parent rule: unset/empty/0 write nothing and log nothing; 1 writes
-   14.44.35211.0 into both views, volatile; a version string writes that version; a bad value writes
+   14.51.36247.0 into both views, volatile; a version string writes that version; a bad value writes
    nothing and says so; a key already there is left alone; a repeated run adds nothing.
 """
 from pathlib import Path
@@ -47,25 +48,28 @@ server = (n_dir / "server_ios.c").read_text()
 smt = func(loader, "static void start_main_thread(void)")
 i_hw, i_vc, i_files = smt.find("ios_hw_registry_publish();"), smt.find("ios_vcrt_arm64_key_publish();"), smt.find("init_files();")
 check("start_main_thread: ios_hw_registry_publish -> ios_vcrt_arm64_key_publish -> init_files", 0 <= i_hw < i_vc < i_files)
-check("engine: \"1\" writes 14.44.35211.0", "unsigned int v[4] = { 14, 44, 35211, 0 }" in server)
+check("engine: \"1\" writes 14.51.36247.0 (vcrt-marker-1451)", "unsigned int v[4] = { 14, minor, build, 0 }" in server
+      and '"MADEIRA_VCRT_ARM64_KEY", 51, 36247, arm64_keys' in server and '"MADEIRA_VCRT_X64_KEY", 44, 35211, x64_keys' in server)
 check("the call is iOS-only, declared next to it, and the only one",
       re.search(r"#ifdef WINE_IOS\n(?:\s*/\*.*?\*/\n)?\s*\{\n\s*extern void ios_vcrt_arm64_key_publish\(void\);\n"
                 r"\s*ios_vcrt_arm64_key_publish\(\);\n\s*\}\n#endif", smt, re.S) is not None
       and loader.count("ios_vcrt_arm64_key_publish();") == 1 and server.count("ios_vcrt_arm64_key_publish();") == 0)
 pub = func(server, "void ios_vcrt_arm64_key_publish(void)")
+helper = func(server, "static void ios_vcrt_marker_publish(")   # (vcrt-x64-key) shared with the x64 marker
 # the value writers, the version parser and the function: from ios_vcrt_sz to the function's end
 region = server[server.index("static void ios_vcrt_sz( HANDLE key, const char *name, const char *value )"):
                 server.index(pub) + len(pub)]
 check("one getenv of MADEIRA_VCRT_ARM64_KEY, and the function returns on unset/empty/0 before any registry call",
-      server.count('getenv( "MADEIRA_VCRT_ARM64_KEY" )') == 1
-      and pub.index("return;") < pub.index("NtOpenKey") and pub.index("return;") < pub.index("ios_hw_key"))
+      server.count('ios_vcrt_marker_publish( "arm64", "MADEIRA_VCRT_ARM64_KEY", 51, 36247, arm64_keys') == 1
+      and helper.count("getenv( envname )") == 1
+      and helper.index("return;") < helper.index("NtOpenKey") and helper.index("return;") < helper.index("ios_hw_key"))
 check("keys are made by the volatile level-by-level helper only (no NtCreateKey of its own)",
-      "ios_hw_key( machine, keys[i] )" in pub and "NtCreateKey" not in region)
+      "ios_hw_key_levels( machine, keys[i], parents_kept )" in helper and "NtCreateKey" not in region)
 check("an existing key is only opened for query, never written",
-      "NtOpenKey( &key, KEY_QUERY_VALUE, &attr )" in pub and "KEY_SET_VALUE" not in pub)
+      "NtOpenKey( &key, KEY_QUERY_VALUE, &attr )" in helper and "KEY_SET_VALUE" not in helper)
 check("the region sits inside the WINE_IOS block that ends before server_ios.c's server_init_process",
       server.rindex("#ifdef WINE_IOS", 0, server.index("void ios_vcrt_arm64_key_publish(void)"))
-      < server.index("void ios_vcrt_arm64_key_publish(void)") < server.index("size_t server_init_process(void)"))
+      < server.index("void ios_vcrt_arm64_key_publish(void)") < server.index("void server_init_process( struct thread_data *data )"))
 
 # ------------------------------------------------------------ 2. against a fake registry
 harness = r'''
@@ -261,7 +265,8 @@ static void reset( void )
 }
 #define K64  "\\Registry\\Machine\\Software\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\arm64"
 #define K32  "\\Registry\\Machine\\Software\\Wow6432Node\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\arm64"
-#define DEF  "Bld=dword:35211;Installed=dword:1;Major=dword:14;Minor=dword:44;Rbld=dword:0;Version=sz:14.44.35211.0;"
+#define DEF  "Bld=dword:36247;Installed=dword:1;Major=dword:14;Minor=dword:51;Rbld=dword:0;Version=sz:14.51.36247.0;"
+#define DEF64 "Bld=dword:35211;Installed=dword:1;Major=dword:14;Minor=dword:44;Rbld=dword:0;Version=sz:14.44.35211.0;"
 
 int main( void )
 {
@@ -276,7 +281,7 @@ int main( void )
         assert( !creates && !sets && !log_lines && !open_handles && !find( K64 ) && !find( K32 ) );
     }
 
-    /* 1: 14.44.35211.0 in both views, volatile, one log line */
+    /* 1: 14.51.36247.0 in both views, volatile, one log line */
     reset();
     setenv( "MADEIRA_VCRT_ARM64_KEY", "1", 1 );
     ios_vcrt_arm64_key_publish();
@@ -287,7 +292,7 @@ int main( void )
     assert( !strcmp( vals( "\\Registry\\Machine\\Software\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64" ), "" ) );
     assert( !strncmp( last_log, "[vcrt-arm64] ", 13 ) );
     assert( strstr( last_log, "HKLM\\SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\arm64 "
-                              "(volatile) Installed=1 Version 14.44.35211.0: 2 of 2 view(s) written, 0 already there and "
+                              "(volatile) Installed=1 Version 14.51.36247.0: 2 of 2 view(s) written, 0 already there and "
                               "left alone, 0 could not be made; MADEIRA_VCRT_ARM64_KEY unset or 0 turns it off" ) );
     printf( "on: %u keys, %u values, line: %s\n", creates, sets, last_log );
 
@@ -342,8 +347,17 @@ int main( void )
     add( add( add( root_node, "Registry", 0 ), "Machine", 0 ), "Software", 0 );
     setenv( "MADEIRA_VCRT_ARM64_KEY", "1", 1 );
     ios_vcrt_arm64_key_publish();
-    assert( find( K64 ) && !strcmp( vals( K64 ), DEF ) && find( K64 )->parent->is_volatile );
+    assert( find( K64 ) && !strcmp( vals( K64 ), DEF ) && !find( K64 )->parent->is_volatile && find( K64 )->is_volatile );
     assert( find( K32 ) && !open_handles );
+    reset();
+    node_count = 0;
+    root_node = add( NULL, "", 0 );
+    add( add( add( root_node, "Registry", 0 ), "Machine", 0 ), "Software", 0 );
+    setenv( "MADEIRA_VCRT_ARM64_KEY", "1", 1 );
+    setenv( "MADEIRA_VCRT_PARENTS", "0", 1 );
+    ios_vcrt_arm64_key_publish();
+    unsetenv( "MADEIRA_VCRT_PARENTS" );
+    assert( find( K64 ) && find( K64 )->parent->is_volatile && find( K32 ) && !open_handles );
 
     /* a registry that refuses: counted, no crash, no half-written line */
     reset();
@@ -354,11 +368,28 @@ int main( void )
     ios_vcrt_arm64_key_publish();
     assert( !creates && !sets && !open_handles && strstr( last_log, "0 of 2 view(s) written, 0 already there and left alone, 2 could not be made" ) );
 
+    /* (vcrt-x64-key) the x64 marker: native view only, volatile; arm64 stays off */
+    reset();
+    node_count = 0;
+    root_node = add( NULL, "", 0 );
+    add( add( add( root_node, "Registry", 0 ), "Machine", 0 ), "Software", 0 );
+    creates = sets = log_lines = 0;
+    unsetenv( "MADEIRA_VCRT_ARM64_KEY" );
+    setenv( "MADEIRA_VCRT_X64_KEY", "1", 1 );
+    ios_vcrt_arm64_key_publish();
+    unsetenv( "MADEIRA_VCRT_X64_KEY" );
+    {
+        const char *x64 = "\\Registry\\Machine\\Software\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64";
+        assert( find( x64 ) && find( x64 )->is_volatile && !strcmp( vals( x64 ), DEF64 ) );
+        assert( !find( K64 ) && !find( K32 ) && sets == 6 && log_lines == 1 && !open_handles );
+        assert( !strncmp( last_log, "[vcrt-x64] ", 11 ) && strstr( last_log, "1 of 1 view(s) written" ) );
+    }
+
     puts( "harness ok" );
     return 0;
 }
 '''
-harness = harness.replace("@@HK@@", func(server, "static HANDLE ios_hw_key( const char *base, const char *subpath )")) \
+harness = harness.replace("@@HK@@", "static HANDLE ios_hw_key_levels( const char *base, const char *subpath, int parents_kept );\n" + func(server, "static HANDLE ios_hw_key( const char *base, const char *subpath )") + "\n" + func(server, "static HANDLE ios_hw_key_levels( const char *base, const char *subpath, int parents_kept )\n{")) \
                  .replace("@@REGION@@", region)
 
 if not CC:
@@ -375,7 +406,9 @@ else:
              "-Wno-unused-but-set-variable", "-Wno-deprecated-declarations", "-Wno-pointer-sign", "-Wno-unknown-pragmas",
              # gcc only: strnlen's bound is the destination's size while the (NUL-terminated) source is smaller
              "-Wno-unknown-warning-option", "-Wno-stringop-overread",
-             "-fshort-wchar", "-D__WINESRC__", "-DWINE_UNIX_LIB", "-I", str(wine / "include"), "-I", str(n_dir)]
+             # clang 21 at -O1 turns init_unicode_string's loop into a call to the C library's wcslen, which
+             # counts 4-byte characters whatever -fshort-wchar says (check-hidpad.py does the same)
+             "-fno-builtin", "-fshort-wchar", "-D__WINESRC__", "-DWINE_UNIX_LIB", "-I", str(wine / "include"), "-I", str(n_dir)]
     cc = subprocess.run([CC] + flags + [str(src), "-o", str(exe)], capture_output=True, text=True)
     if cc.returncode:
         print(cc.stderr[-4000:])

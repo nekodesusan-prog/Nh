@@ -1,0 +1,22 @@
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 2af896c3..52dffb6d 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -5049,6 +5049,17 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
+ #ifdef WINE_IOS
+         /* madeira-bcd: hide host version plist: *unix_name_ret is set, the caller frees it */
+         if (ios_hidden_host_file( unix_name, lenA )) return STATUS_OBJECT_NAME_NOT_FOUND;
++        /* (dmusic-bank) dmloader's Linux sound bank paths become Madeira's own (midi_out_ios.c) */
++        {
++            extern char *madeira_dmusic_bank( const char *unix_name, size_t len );
++            char *bank = madeira_dmusic_bank( unix_name, lenA );
++            if (bank)
++            {
++                free( unix_name );
++                *unix_name_ret = unix_name = bank;
++                lenA = strlen( bank );
++            }
++        }
+ #endif
+         status = find_drive_nt_root( unix_name, lenA, &buffer, disposition );
+         if (buffer)

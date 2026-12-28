@@ -63,7 +63,7 @@ indirect enum SteamBinaryValue: Equatable {
         switch self {
         case .int(let i): return i
         case .string(let s): return Int64(s.trimmingCharacters(in: .whitespaces))
-        case .float(let f): return Int64(f)
+        case .float(let f): return Int64(exactly: f.rounded(.towardZero))   // nil for NaN, infinity and out of range
         case .object: return nil
         }
     }
@@ -322,8 +322,8 @@ final class AchievementWatcher {
     private static func next() {
         guard !waiting.isEmpty else { window?.isHidden = true; window = nil; return }
         let (achievement, appID) = waiting.removeFirst()
-        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
-            .first(where: { $0.activationState == .foregroundActive }) ?? UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
+        guard let scene = UIApplication.shared.phoneScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) ?? UIApplication.shared.phoneScenes.first as? UIWindowScene else { return }
         let host = UIHostingController(rootView: AchievementBannerView(achievement: achievement, appID: appID))
         host.view.backgroundColor = .clear
         let banner = PassthroughWindow(windowScene: scene)

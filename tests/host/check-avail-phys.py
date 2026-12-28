@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Ported from a community host check; anchors are the merged engine code's.
+# Portions copyright 2026 thebcd69 (BCD): code taken from https://github.com/thebcd69/bcd-games
+# under GPL-3.0-or-later and modified for Madeira in October and November 2026. See THIRD-PARTY-NOTICES.md.
 """Opt-in available physical memory (madeira.cfg avail-phys = 1), the ntdll side; no Wine runs.
 
   - ios_avail_phys, cut out of build/ntdll-unix/virtual_ios.c and compiled on
@@ -135,7 +136,7 @@ int main(void)
     set_image(TITLE);
     EXPECT(ios_avail_phys(4000 * MB) == (CEF_ON ? 250 : 4000) * MB, "cef: the title sees the real figure");
     EXPECT(CEF_ON ? ios_calls == 6 : ios_calls == 0, "cef: iOS asked only with avail-phys");
-    EXPECT(cfg_reads == 2, "cef: config read once (two keys)");
+    EXPECT(cfg_reads == 3, "cef: config read once (three keys: avail-phys, avail-phys-cef-mb, avail-phys-floor-mb)");
     {
         int before = lines;
         set_image("steamwebhelper.exe");
@@ -148,7 +149,7 @@ int main(void)
     EXPECT(ios_avail_phys(3000 * MB) == 3000 * MB, "off: the phone's free memory, untouched");
     EXPECT(ios_avail_phys(2000 * MB) == 2000 * MB, "off: again");
     EXPECT(ios_calls == 0, "off: iOS is never asked");
-    EXPECT(cfg_reads == 2, "off: config read once (two keys)");
+    EXPECT(cfg_reads == 3, "off: config read once (three keys: avail-phys, avail-phys-cef-mb, avail-phys-floor-mb)");
     EXPECT(lines == 0, "off: no log line");
     set_image("steamwebhelper.exe");
     EXPECT(ios_avail_phys(3000 * MB) == 3000 * MB, "off: avail-phys-cef-mb unset leaves the helper alone");
@@ -170,7 +171,7 @@ int main(void)
     EXPECT(ios_avail_phys(4000 * MB) == 4000 * MB, "on: iOS answers 0 -> the phone's figure");
     ios_left = (size_t)0x7ffffddb00000ull;
     EXPECT(ios_avail_phys(4000 * MB) == 4000 * MB, "on: a no-limit sentinel -> the phone's figure");
-    EXPECT(cfg_reads == 2, "on: config read once (two keys)");
+    EXPECT(cfg_reads == 3, "on: config read once (three keys: avail-phys, avail-phys-cef-mb, avail-phys-floor-mb)");
     set_image("steamwebhelper.exe");
     ios_left = 2000 * MB;
     EXPECT(ios_avail_phys(4000 * MB) == 2000 * MB, "on: avail-phys-cef-mb unset leaves the helper's headroom alone");

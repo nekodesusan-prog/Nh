@@ -1,4 +1,6 @@
 #!/bin/bash
+# Portions copyright 2026 thebcd69 (BCD): code taken from pull requests willfaust/Madeira#337 to #346 (thebcd69, 2026-10-15) and https://github.com/thebcd69/bcd-games
+# under GPL-3.0-or-later and modified for Madeira in October and November 2026. See THIRD-PARTY-NOTICES.md.
 # Build madeira_d3d12.dll as ARM64EC, plus the x64 test executable.
 #
 # A SEPARATE DLL, not a replacement for the bundled d3d12.dll: the design says
@@ -97,7 +99,7 @@ fi
 echo "=== madeira_d3d12.dll (arm64ec) ==="
 # ml1310: DXMT's BCn decoders, for BC uploads on GPUs without BC sampling.
 for cpp in "$SRC/mad_bcn.cpp" "$REPO_ROOT/dxmt/src/dxmt/dxmt_bcn.cpp"; do
-    "$MINGW/arm64ec-w64-mingw32-clang++" -c -O2 -std=c++17 -fno-exceptions -fno-rtti \
+    "$MINGW/arm64ec-w64-mingw32-clang++" -c -O2 -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
         -I"$REPO_ROOT/dxmt/src/dxmt" -o "$OUT/$(basename "$cpp" .cpp).o" "$cpp"
 done
 "$MINGW/arm64ec-w64-mingw32-clang" -shared -O2 -Wall ${EXTRA[@]+"${EXTRA[@]}"} \

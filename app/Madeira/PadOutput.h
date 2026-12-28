@@ -20,8 +20,15 @@ void madeira_pad_output_configure(int xinput, int hid);
 /// player 1), or nil. GamepadInput.refreshControllers reports every change.
 void madeira_pad_output_set_slot(int slot, GCController *_Nullable controller);
 
+/// Half a second of rumble on player 1's controller, the way a game's rumble plays there (pad-rumble-ask).
+void madeira_pad_output_try(void);
+
 /// 0 when the app resigns active / goes to the background: motors stop and
 /// adaptive triggers go off. 1 re-applies what the game last asked for.
 void madeira_pad_output_set_active(int active);
+
+/// The game session ended (exit or crash): stops every motor and trigger effect
+/// and clears the stored motor speeds.
+void madeira_pad_output_session_end(void);
 
 NS_ASSUME_NONNULL_END

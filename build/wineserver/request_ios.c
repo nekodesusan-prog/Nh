@@ -87,38 +87,15 @@ static void master_socket_poll_event( struct fd *fd, int event );
 
 static const struct object_ops master_socket_ops =
 {
-    sizeof(struct master_socket),  /* size */
-    &no_type,                      /* type */
-    master_socket_dump,            /* dump */
-    no_add_queue,                  /* add_queue */
-    NULL,                          /* remove_queue */
-    NULL,                          /* signaled */
-    NULL,                          /* satisfied */
-    no_signal,                     /* signal */
-    no_get_fd,                     /* get_fd */
-    default_get_sync,              /* get_sync */
-    default_map_access,            /* map_access */
-    default_get_sd,                /* get_sd */
-    default_set_sd,                /* set_sd */
-    no_get_full_name,              /* get_full_name */
-    no_lookup_name,                /* lookup_name */
-    no_link_name,                  /* link_name */
-    NULL,                          /* unlink_name */
-    no_open_file,                  /* open_file */
-    no_kernel_obj_list,            /* get_kernel_obj_list */
-    no_close_handle,               /* close_handle */
-    master_socket_destroy          /* destroy */
+    .size    = sizeof(struct master_socket),
+    .type    = &no_type,
+    .dump    = master_socket_dump,
+    .destroy = master_socket_destroy,
 };
 
 static const struct fd_ops master_socket_fd_ops =
 {
-    NULL,                          /* get_poll_events */
-    master_socket_poll_event,      /* poll_event */
-    NULL,                          /* flush */
-    NULL,                          /* get_fd_type */
-    NULL,                          /* ioctl */
-    NULL,                          /* queue_async */
-    NULL                           /* reselect_async */
+    .poll_event = master_socket_poll_event,
 };
 
 
@@ -174,51 +151,54 @@ void *set_reply_data_size( data_size_t size )
 static const struct object_attributes empty_attributes;
 
 /* return object attributes from the current request */
-const struct object_attributes *get_req_object_attributes( const struct security_descriptor **sd,
-                                                           struct unicode_str *name,
-                                                           struct object **root )
+bool get_req_object_attributes( struct object_params *params )
 {
     const struct object_attributes *attr = get_req_data();
     data_size_t size = get_req_data_size();
 
-    if (root) *root = NULL;
+    params->root = NULL;
+    params->sd   = NULL;
 
     if (!size)
     {
-        *sd = NULL;
-        name->len = 0;
-        return &empty_attributes;
+        params->name.len = 0;
+        params->attr     = 0;
+        params->objattr  = &empty_attributes;
+        return true;
     }
-
     if ((size < sizeof(*attr)) || (size - sizeof(*attr) < attr->sd_len) ||
         (size - sizeof(*attr) - attr->sd_len < attr->name_len))
     {
         set_error( STATUS_ACCESS_VIOLATION );
-        return NULL;
+        return false;
     }
     if (attr->sd_len && !sd_is_valid( (const struct security_descriptor *)(attr + 1), attr->sd_len ))
     {
         set_error( STATUS_INVALID_SECURITY_DESCR );
-        return NULL;
+        return false;
     }
     if ((attr->name_len & (sizeof(WCHAR) - 1)) || attr->name_len >= 65534)
     {
         set_error( STATUS_OBJECT_NAME_INVALID );
-        return NULL;
+        return false;
     }
-    if (root && attr->rootdir && attr->name_len)
+    if (attr->rootdir && attr->name_len)
     {
-        if (!(*root = get_handle_obj( current->process, attr->rootdir, 0, NULL ))) return NULL;
+        if (!(params->root = get_handle_obj( current->process, attr->rootdir, 0, NULL ))) return false;
     }
-    *sd = attr->sd_len ? (const struct security_descriptor *)(attr + 1) : NULL;
-    name->len = attr->name_len;
-    name->str = (const WCHAR *)(attr + 1) + attr->sd_len / sizeof(WCHAR);
-    return attr;
+    if (attr->sd_len) params->sd = (const struct security_descriptor *)(attr + 1);
+
+    params->name.len = attr->name_len;
+    params->name.str = (const WCHAR *)(attr + 1) + attr->sd_len / sizeof(WCHAR);
+    params->attr     = attr->attributes;
+    params->objattr  = attr;
+    return true;
 }
 
 /* return a pointer to the request data following an object attributes structure */
-const void *get_req_data_after_objattr( const struct object_attributes *attr, data_size_t *len )
+const void *get_req_data_after_objattr( const struct object_params *params, data_size_t *len )
 {
+    const struct object_attributes *attr = params->objattr;
     data_size_t size = (sizeof(*attr) + (attr->sd_len & ~1) + (attr->name_len & ~1) + 3) & ~3;
 
     if (attr == &empty_attributes || size >= get_req_data_size())
@@ -341,6 +321,32 @@ static void ios_regflush_request(void)
     ios_regflush_save( "now" );
 }
 
+/* madeira [report-trace] (log only, per game): env.MADEIRA_REPORT_TRACE = 1; unset or 0: off */
+static int ios_report_trace_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv( "MADEIRA_REPORT_TRACE" ); on = e && e[0] == '1'; }
+    return on;
+}
+
+/* madeira [paused-ran] (log only). A thread that the game has paused with SuspendThread must not run. Here it does, unless
+ * MADEIRA_REAL_SUSPEND = 1 (stop_thread, thread.c). Unity's Mono sets a mark bit in the first word of every object while
+ * it believes that all threads stand still; a thread that runs then jumps to a scrambled address (Subnautica). A request
+ * from a paused thread shows that it ran. The first 24, then every 4096th, and always the one that ends a crashed program. */
+static void ios_paused_runner( struct thread *thread, enum request req )
+{
+    extern int ios_real_suspend_enabled(void);
+    static unsigned int seen;
+    int crash = req == REQ_terminate_process &&
+                (unsigned int)thread->req.terminate_process_request.exit_code >= 0xc0000000u;
+
+    if (thread->suspend <= 0 || thread->ios_mach_suspended || !ios_report_trace_on()) return;
+    if (++seen > 24 && seen % 4096 && !crash) return;
+    fprintf( stderr, "[paused-ran] #%u tid=%04x pid=%04x sent request %d while the game had paused it (count %d, "
+             "MADEIRA_REAL_SUSPEND=%d)%s\n", seen, thread->id, thread->process ? thread->process->id : 0, (int)req,
+             thread->suspend, ios_real_suspend_enabled(), crash ? " AND ENDS THE PROGRAM AFTER A CRASH" : "" );
+}
+
 /* madeira-bcd: the ml1055 request census, moved out of call_req_handler unchanged so a
  * direct request (ios_srv_direct_call) is counted the same way. current is thread. */
 static void ios_req_census( struct thread *thread, enum request req )
@@ -366,6 +372,7 @@ static void ios_req_census( struct thread *thread, enum request req )
      * Shapes: single, single alertable, any of many, all of many,
      * signal-and-wait, keyed event, other; objects by the first handle. */
     static unsigned long sel_shape[7], sel_obj[8], sel_multi_sem;
+    ios_paused_runner( thread, req );
     if (req == REQ_select &&
         get_req_data_size() >= sizeof(union apc_result) + sizeof(enum select_opcode))
     {
@@ -447,13 +454,15 @@ static void ios_req_census( struct thread *thread, enum request req )
         memset( hh, 0, sizeof(hh) );
         fprintf( stderr, "[srv-req] ml1055 last 200000 requests in %.1f s:%s\n",
                  (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9, line );
-        if (cursor_flags[0] + cursor_flags[1] + cursor_flags[2] + cursor_flags[3] + cursor_flags[4])
+        extern unsigned long ios_clip_repeats_skipped, ios_clip_client_repeats;
+        unsigned long clip_client = __atomic_load_n( &ios_clip_client_repeats, __ATOMIC_RELAXED );
+        if (cursor_flags[0] + cursor_flags[1] + cursor_flags[2] + cursor_flags[3] + cursor_flags[4] || clip_client)
         {
-            extern unsigned long ios_clip_repeats_skipped;
             fprintf( stderr, "[srv-req] set_cursor by flag: handle=%lu count=%lu pos=%lu clip=%lu noclip=%lu "
-                     "fsclip=%lu; unchanged ClipCursor notifications skipped so far: %lu\n",
+                     "fsclip=%lu; unchanged ClipCursor notifications skipped so far: %lu; "
+                     "repeated ClipCursor calls answered without the server so far: %lu\n",
                      cursor_flags[0], cursor_flags[1], cursor_flags[2], cursor_flags[3], cursor_flags[4],
-                     cursor_flags[5], ios_clip_repeats_skipped );
+                     cursor_flags[5], ios_clip_repeats_skipped, clip_client );
             memset( cursor_flags, 0, sizeof(cursor_flags) );
         }
         if (sel_shape[0] + sel_shape[1] + sel_shape[2] + sel_shape[3] + sel_shape[4] + sel_shape[5] + sel_shape[6])
@@ -534,10 +543,10 @@ static void call_req_handler( struct thread *thread )
  * ~10,000 a second); a timer due before the sleeping loop wakes has the request wake it
  * (fd_ios.c add_timeout_user). Thread and process lifetime,
  * suspension, contexts, APC queuing, asynchronous I/O and window messages keep the pipe.
- * A request that cannot run here (the switch went off, the loop is not running, the thread
- * is not fully connected or is not the caller) goes through the pipe as before; one that
- * ends its own thread is sent through the pipe as well, which the server has closed by
- * then, so the client's EPIPE path reports it exactly as it does today. */
+ * A request that cannot run here (the switch went off, the loop is not running, the lock
+ * stays busy, the thread is not fully connected or is not the caller) goes through the pipe
+ * as before; one that ends its own thread is sent through the pipe as well, which the server
+ * has closed by then, so the client's EPIPE path reports it exactly as it does today. */
 os_unfair_lock ios_srv_lock = OS_UNFAIR_LOCK_INIT;
 volatile int ios_srv_direct_live;          /* fd_ios.c: set and cleared by the loop under the lock */
 volatile int ios_srv_timer_added;          /* fd_ios.c add_timeout_user: the sleeping loop must wake */
@@ -594,8 +603,9 @@ static int ios_srv_direct_level( enum request req )
     }
 }
 
-/* call_req_handler's steps with the reply copied out: 1 done, -1 the request ended the thread */
-static int ios_srv_run_direct( struct thread *thread, union generic_reply *reply, void *reply_data )
+/* call_req_handler's steps: 1 done, -1 the request ended the thread. The reply's data is taken from
+ * the thread, for the caller to copy and free once ios_srv_lock is released. */
+static int ios_srv_run_direct( struct thread *thread, union generic_reply *reply, void **reply_data )
 {
     enum request req = thread->req.request_header.req;
     int ret = -1;
@@ -617,8 +627,7 @@ static int ios_srv_run_direct( struct thread *thread, union generic_reply *reply
             reply->reply_header.error = current->error;
             reply->reply_header.reply_size = current->reply_size;
             if (debug_level) trace_reply( req, reply );
-            if (current->reply_size) memcpy( reply_data, current->reply_data, current->reply_size );
-            free( current->reply_data );
+            *reply_data = current->reply_data;
             current->reply_data = NULL;
             ret = 1;
         }
@@ -644,7 +653,7 @@ int ios_srv_direct_call( unsigned int tid, client_ptr_t teb, const union generic
     int level = __atomic_load_n( &g_madeira_srv_direct, __ATOMIC_ACQUIRE ), need, ret, wake = 0;
     union generic_reply reply;
     struct thread *thread;
-    void *data = NULL;
+    void *data = NULL, *out = NULL;
     unsigned int i;
 
     if (level <= 0 || (unsigned int)req >= REQ_NB_REQUESTS) return 0;
@@ -665,7 +674,19 @@ int ios_srv_direct_call( unsigned int tid, client_ptr_t teb, const union generic
         }
     }
 
-    os_unfair_lock_lock( &ios_srv_lock );
+    /* Never sleep on the lock. Its unlock wakes one sleeper; when that thread has been suspended
+     * meanwhile (SuspendThread, a garbage collector), the other sleepers stay asleep, and one of
+     * them may be the thread that would resume it. A busy lock sends the request to the pipe. */
+    for (i = 0; !os_unfair_lock_trylock( &ios_srv_lock ); i++)
+    {
+        if (i == 1000)   /* about 10 us on an M5, less than the pipe's round trip */
+        {
+            __atomic_fetch_add( &ios_srv_direct_fallback, 1, __ATOMIC_RELAXED );
+            free( data );
+            return 0;
+        }
+        YieldProcessor();
+    }
     if (!__atomic_load_n( &ios_srv_direct_live, __ATOMIC_ACQUIRE )) goto pipe;
     if (!(thread = get_thread_from_id( tid )))
     {
@@ -681,7 +702,7 @@ int ios_srv_direct_call( unsigned int tid, client_ptr_t teb, const union generic
     set_current_time();
     memcpy( &thread->req, request, sizeof(thread->req) );
     thread->req_data = data;
-    ret = ios_srv_run_direct( thread, &reply, reply_data );
+    ret = ios_srv_run_direct( thread, &reply, &out );
     free( thread->req_data );   /* NULL when kill_thread has freed it */
     thread->req_data = NULL;
     release_object( thread );
@@ -694,7 +715,15 @@ int ios_srv_direct_call( unsigned int tid, client_ptr_t teb, const union generic
     }
     os_unfair_lock_unlock( &ios_srv_lock );
     if (wake) ios_wineserver_wake();
-    if (ret > 0) memcpy( reply_out, &reply, sizeof(reply) );
+    if (ret > 0)
+    {
+        /* Not under the lock: the caller's buffer can fault, and the fault handler takes locks
+         * (virtual_mutex) whose owner may be waiting for the server. This thread alone holds
+         * the data by now, so a request made by the handler cannot replace it. */
+        if (reply.reply_header.reply_size) memcpy( reply_data, out, reply.reply_header.reply_size );
+        memcpy( reply_out, &reply, sizeof(reply) );
+    }
+    free( out );
     return ret;
 
 pipe:
@@ -706,7 +735,8 @@ pipe:
 #endif
 
 /* madeira-bcd doorbell (fd_ios.c ios_srv_bell): read the request fd of thread
- * `tid` the way a POLLIN on it would; 1 when a request is still partly unread */
+ * `tid` the way a POLLIN on it would; 1 when a request is still partly unread.
+ * A thread that is still reading a reply larger than its pipe rings for the rest. */
 int ios_doorbell_poll_thread( unsigned int tid )
 {
     extern void ios_fd_poll_in( struct fd *fd );
@@ -718,7 +748,8 @@ int ios_doorbell_poll_thread( unsigned int tid )
         clear_error();
         return 0;
     }
-    if (thread->request_fd)
+    if (thread->reply_fd && thread->reply_towrite) write_reply( thread );
+    else if (thread->request_fd)
     {
         ios_fd_poll_in( thread->request_fd );
         again = thread->request_fd && thread->req_toread;
@@ -727,10 +758,55 @@ int ios_doorbell_poll_thread( unsigned int tid )
     return again;
 }
 
+#include <time.h>   /* clock_gettime_nsec_np, [io-stuck] rev 3 */
+/* [io-stuck] rev 3 (LOG ONLY): what read_request last saw for each thread, and
+ * the owning thread's state for fd_ios.c ios_dump_io_stuck. io-stuck rev 2
+ * found Battle.net.exe request pipes with a whole request unread while the
+ * server thread is RUNNING; this says whether the server tried to read them
+ * and what read() answered. Indexed by Wine tid / 4. */
+#define IOS_IOSTUCK_TIDS 16384
+static struct { unsigned int calls, fails; int ret, err; unsigned long long t_ns; } ios_iostuck_rd[IOS_IOSTUCK_TIDS];
+
+static void ios_iostuck_note( struct thread *thread, int ret, int err )
+{
+    unsigned int idx = thread->id >> 2;
+    if (idx >= IOS_IOSTUCK_TIDS) return;
+    ios_iostuck_rd[idx].fails++;
+    ios_iostuck_rd[idx].ret = ret;
+    ios_iostuck_rd[idx].err = err;
+    ios_iostuck_rd[idx].t_ns = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+}
+
+/* 1 and a line in buf when obj is a thread (called from fd_ios.c) */
+int ios_iostuck_thread_fmt( struct object *obj, struct fd *fd, char *buf, size_t len )
+{
+    struct thread *t;
+    unsigned int idx;
+    unsigned long long now = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+
+    if (!obj || !obj->ops || obj->ops->type != &thread_type) return 0;
+    t = (struct thread *)obj;
+    idx = t->id >> 2;
+    if (idx < IOS_IOSTUCK_TIDS && ios_iostuck_rd[idx].t_ns)
+        snprintf( buf, len, "thread=%04x pid=%04x state=%d this-is-its-request-fd=%d req_toread=%u "
+                  "read_request calls=%u failed=%u last-fail ret=%d errno=%d %llums ago",
+                  t->id, t->process ? t->process->id : 0, (int)t->state, t->request_fd == fd, t->req_toread,
+                  ios_iostuck_rd[idx].calls, ios_iostuck_rd[idx].fails, ios_iostuck_rd[idx].ret,
+                  ios_iostuck_rd[idx].err, (now - ios_iostuck_rd[idx].t_ns) / 1000000ull );
+    else
+        snprintf( buf, len, "thread=%04x pid=%04x state=%d this-is-its-request-fd=%d req_toread=%u "
+                  "read_request calls=%u failed=0",
+                  t->id, t->process ? t->process->id : 0, (int)t->state, t->request_fd == fd, t->req_toread,
+                  idx < IOS_IOSTUCK_TIDS ? ios_iostuck_rd[idx].calls : 0 );
+    return 1;
+}
+
 /* read a request from a thread */
 void read_request( struct thread *thread )
 {
     int ret;
+
+    if ((thread->id >> 2) < IOS_IOSTUCK_TIDS) ios_iostuck_rd[thread->id >> 2].calls++;   /* [io-stuck] */
 
     if (!thread->req_toread)  /* no pending request */
     {
@@ -768,6 +844,7 @@ void read_request( struct thread *thread )
     }
 
 error:
+    ios_iostuck_note( thread, ret, ret < 0 ? errno : 0 );   /* [io-stuck] rev 3, log only */
     if (!ret)  /* closed pipe */
     {
         /* ml586: this kill was previously SILENT — the 0060-family autopsy
@@ -823,7 +900,9 @@ int receive_fd( struct process *process )
         struct thread *thread;
 
         if (data.tid) thread = get_thread_from_id( data.tid );
-        else thread = (struct thread *)grab_object( get_process_first_thread( process ));
+        /* srv-add-first-thread: an empty thread list logs "receive_fd BAD ... cause=no-thread"
+         * below instead of calling grab_object( NULL ) (the 0.2.37-0.2.40 hang) */
+        else if ((thread = get_process_first_thread( process ))) grab_object( thread );
 
         if (!thread || thread->process != process || thread->state == TERMINATED)
         {
@@ -1023,8 +1102,10 @@ static void master_socket_poll_event( struct fd *fd, int event )
         ws_log("[wineserver] create_process returned %p", (void*)process);
         if (process)
         {
+            struct thread *thread;
             ws_log("[wineserver] calling create_thread...");
-            create_thread( -1, process, NULL );
+            thread = create_thread( -1, process, NULL );
+            if (thread) add_process_thread( process, thread );
             ws_log("[wineserver] create_thread done, releasing...");
             release_object( process );
             ws_log("[wineserver] client fully connected!");
@@ -1051,9 +1132,23 @@ void master_socket_handle_client(int client_fd)
 
     if (process)
     {
+        struct thread *thread;
+        const char *off;
+
         ws_log("[wineserver] calling create_thread...");
-        create_thread( -1, process, NULL );
-        ws_log("[wineserver] create_thread done, releasing...");
+        thread = create_thread( -1, process, NULL );
+        /* Wine 11.22 moved add_process_thread() out of create_thread() into its callers.
+         * The 11.22 port added it to master_socket_poll_event above but not to this iOS
+         * twin, which is the path every Madeira process takes (the socketpair bypass).
+         * Without it the process has no threads: the first send_fd from the client
+         * (init step 7, tid 0) reaches receive_fd -> get_process_first_thread() == NULL ->
+         * grab_object( NULL ), and the server thread never returns (0.2.40 log, [init-hang]:
+         * "pc ... = grab_object+0", "lr ... = receive_fd+0x184", passes frozen at 402).
+         * Off: env MADEIRA_SRV_ADD_FIRST_THREAD=0 (restores the 0.2.37-0.2.40 hang). */
+        off = getenv( "MADEIRA_SRV_ADD_FIRST_THREAD" );
+        if (thread && !(off && off[0] == '0' && !off[1])) add_process_thread( process, thread );
+        ws_log("[wineserver] create_thread done (thread %04x, process %04x), releasing...",
+               thread ? thread->id : 0, process->id);
         release_object( process );
         ws_log("[wineserver] client fully connected!");
     }
@@ -1064,11 +1159,24 @@ void master_socket_handle_client(int client_fd)
 }
 #endif
 
+#ifdef WINE_IOS
+/* MADEIRA ws-bind-fallback: see madeira_ws_bind_fallback() below acquire_lock's helpers. */
+static char *madeira_ws_alt_socket;      /* full path of the socket step 1 made, or NULL */
+static int madeira_ws_master_is_pair;    /* 1: step 2, the master fd is one end of a socketpair */
+static int madeira_ws_pair_peer = -1;    /* step 2: the other end, kept open and never written */
+#endif
+
 /* remove the socket upon exit */
 static void socket_cleanup(void)
 {
     static int do_it_once;
-    if (!do_it_once++) unlink( server_socket_name );
+    if (!do_it_once++)
+    {
+        unlink( server_socket_name );
+#ifdef WINE_IOS
+        if (madeira_ws_alt_socket) unlink( madeira_ws_alt_socket );   /* ws-bind-fallback step 1 */
+#endif
+    }
 }
 
 /* create a directory and check its permissions */
@@ -1085,6 +1193,20 @@ static void create_dir( const char *name, struct stat *st )
     }
     if (!S_ISDIR(st->st_mode)) fatal_error( "%s is not a directory\n", name );
     if (st->st_uid != getuid()) fatal_error( "%s is not owned by you\n", name );
+    /* madeira [server-dir-repair]: a move to a new phone, a restored backup or a copy in Files brings the folder back
+     * with other permissions (0755), and refusing them here ended every session before any game ran. The app's container
+     * is private to it, so make the folder ours again. After EmuPC b9783fb (yabdelsa2862-lab, their issue 59), LGPL-2.1+
+     * as this file. env.MADEIRA_SERVER_DIR_REPAIR = 0 turns it off. */
+    if (st->st_mode & 077)
+    {
+        const char *e = getenv( "MADEIRA_SERVER_DIR_REPAIR" );
+        if (!(e && e[0] == '0'))
+        {
+            ws_log( "[server-dir] %s had mode %03o: set to 700 rev=server-dir-repair-1", name, st->st_mode & 0777 );
+            if (chmod( name, 0700 ) == -1 || lstat( name, st ) == -1)
+                fatal_error( "chmod %s: %s\n", name, strerror( errno ));
+        }
+    }
     if (st->st_mode & 077) fatal_error( "%s must not be accessible by other users\n", name );
 }
 
@@ -1255,6 +1377,94 @@ int kill_lock_owner( int sig )
     return ret;
 }
 
+#ifdef WINE_IOS
+/* MADEIRA ws-bind-fallback (Nov 22 2026, Sentry: one player, 4 games, every start).
+ * Some iOS setups refuse bind() of a Unix socket inside the Wine prefix with EPERM, though
+ * plain files work there: Madeira run inside LiveContainer's Multitask mode (willfaust/Madeira
+ * issue #562: <prefix>/.wineserver, <prefix>, Documents and Library/Caches all refuse; TMPDIR
+ * binds fine). wineserver then dies with "bind: Operation not permitted" and no game starts.
+ * Every Madeira process reaches the server through the socketpair bypass (WineProcessBridge.m
+ * wine_process_start -> wineserver_inject_client_fd), so nothing connects to this socket by
+ * its path; it only has to exist for open_master_socket() to carry on.
+ *   Step 1: bind the same socket in <TMPDIR>/ws-<dev>-<ino>/socket (relative bind after a
+ *           chdir, so the long LiveContainer TMPDIR never hits the 104-byte sun_path limit).
+ *   Step 2: if that is refused too, use one end of a socketpair as the master fd. Its other
+ *           end stays open and is never written, so the master socket never polls readable.
+ * Only runs after bind() failed with EPERM or EACCES; every other start is unchanged.
+ * env.MADEIRA_WS_BIND_FALLBACK = 0 turns it off (the old fatal "bind: ..." error). */
+static int madeira_ws_bind_fallback( int *fd )
+{
+    int err = errno, s, pair[2];   /* errno first: getenv must not clobber it */
+    const char *env = getenv( "MADEIRA_WS_BIND_FALLBACK" );
+    const char *tmp = getenv( "TMPDIR" );
+    char *dir = NULL;
+    struct stat st;
+    struct sockaddr_un addr;
+    int slen;
+
+    if (env && env[0] == '0' && !env[1]) { errno = err; return 0; }
+    ws_log( "[ws-bind-fallback] bind in %s refused: %s (env.MADEIRA_WS_BIND_FALLBACK = 0 turns this off)",
+            server_dir, strerror( err ));
+
+    /* step 1: the app's own temporary folder */
+    if (tmp && tmp[0] == '/' && fstat( server_dir_fd, &st ) != -1 &&
+        asprintf( &dir, "%s/ws-%llx-%llx", tmp,
+                  (unsigned long long)st.st_dev, (unsigned long long)st.st_ino ) != -1)
+    {
+        if ((mkdir( dir, 0700 ) == 0 || errno == EEXIST) && chdir( dir ) == 0)
+        {
+            unlink( server_socket_name );   /* we hold the server lock, so a leftover is stale */
+            memset( &addr, 0, sizeof(addr) );
+            addr.sun_family = AF_UNIX;
+            strcpy( addr.sun_path, server_socket_name );
+            slen = sizeof(addr) - sizeof(addr.sun_path) + strlen(addr.sun_path) + 1;
+#ifdef HAVE_STRUCT_SOCKADDR_UN_SUN_LEN
+            addr.sun_len = slen;
+#endif
+            if ((s = socket( AF_UNIX, SOCK_STREAM, 0 )) != -1)
+            {
+                if (bind( s, (struct sockaddr *)&addr, slen ) == 0)
+                {
+                    chmod( server_socket_name, 0600 );
+                    if (fchdir( server_dir_fd ) == -1)
+                        fatal_error( "fchdir back to %s: %s\n", server_dir, strerror( errno ));
+                    if (asprintf( &madeira_ws_alt_socket, "%s/%s", dir, server_socket_name ) == -1)
+                        madeira_ws_alt_socket = NULL;
+                    ws_log( "[ws-bind-fallback] step 1: socket bound in %s", dir );
+                    close( *fd );
+                    *fd = s;
+                    free( dir );
+                    return 1;
+                }
+                ws_log( "[ws-bind-fallback] step 1: bind in %s refused too: %s", dir, strerror( errno ));
+                close( s );
+            }
+            else ws_log( "[ws-bind-fallback] step 1: socket: %s", strerror( errno ));
+        }
+        else ws_log( "[ws-bind-fallback] step 1: cannot use %s: %s", dir, strerror( errno ));
+        if (fchdir( server_dir_fd ) == -1)
+            fatal_error( "fchdir back to %s: %s\n", server_dir, strerror( errno ));
+        free( dir );
+    }
+    else ws_log( "[ws-bind-fallback] step 1: no usable TMPDIR" );
+
+    /* step 2: no path at all */
+    if (socketpair( AF_UNIX, SOCK_STREAM, 0, pair ) == -1)
+    {
+        ws_log( "[ws-bind-fallback] step 2: socketpair: %s", strerror( errno ));
+        errno = err;
+        return 0;
+    }
+    close( *fd );
+    *fd = pair[0];   /* pair[1] is kept open on purpose and never written */
+    madeira_ws_pair_peer = pair[1];
+    madeira_ws_master_is_pair = 1;
+    ws_log( "[ws-bind-fallback] step 2: master socket is a socketpair (fd=%d, peer %d); clients use the injected socketpair",
+            pair[0], pair[1] );
+    return 1;
+}
+#endif
+
 /* acquire the main server lock */
 static void acquire_lock(void)
 {
@@ -1263,6 +1473,13 @@ static void acquire_lock(void)
     struct flock fl;
     int fd, slen, got_lock = 0;
 
+#ifdef WINE_IOS
+    /* ws-bind-fallback: wineserver restarts inside the app for every game, so forget the last start's choice */
+    madeira_ws_master_is_pair = 0;
+    if (madeira_ws_pair_peer != -1) { close( madeira_ws_pair_peer ); madeira_ws_pair_peer = -1; }
+    free( madeira_ws_alt_socket );
+    madeira_ws_alt_socket = NULL;
+#endif
     fd = create_server_lock();
 
     fl.l_type   = F_WRLCK;
@@ -1328,10 +1545,20 @@ static void acquire_lock(void)
             exit(2); /* we didn't get the lock, exit with special status */
 #endif
         }
+#ifdef WINE_IOS
+        if ((errno == EPERM || errno == EACCES) && madeira_ws_bind_fallback( &fd ))
+            goto madeira_ws_bound;
+#endif
         fatal_error( "bind: %s\n", strerror( errno ));
     }
+#ifdef WINE_IOS
+madeira_ws_bound:
+#endif
     atexit( socket_cleanup );
     chmod( server_socket_name, 0600 );  /* make sure no other user can connect */
+#ifdef WINE_IOS
+    if (!madeira_ws_master_is_pair)
+#endif
     if (listen( fd, 5 ) == -1) fatal_error( "listen: %s\n", strerror( errno ));
     /* iOS: make master socket non-blocking so accept() never blocks */
     fcntl( fd, F_SETFL, O_NONBLOCK );
@@ -1341,6 +1568,12 @@ static void acquire_lock(void)
         !(master_socket->fd = create_anonymous_fd( &master_socket_fd_ops, fd, &master_socket->obj, 0 )))
         fatal_error( "out of memory\n" );
     ws_log("[wineserver] acquire_lock: master_socket->fd unix_fd=%d", get_unix_fd(master_socket->fd));
+#ifdef WINE_IOS
+    /* ws-bind-fallback step 2: a socketpair master never has clients to accept; don't poll it,
+     * or a stray write to the peer would make accept() fail with EINVAL in a busy loop */
+    if (madeira_ws_master_is_pair) set_fd_events( master_socket->fd, 0 );
+    else
+#endif
     set_fd_events( master_socket->fd, POLLIN );
     make_object_permanent( &master_socket->obj );
 }

@@ -38,6 +38,7 @@ harness = r'''
 #include <string.h>
 #include <stdarg.h>
 #include <errno.h>
+#include <pthread.h>
 #include <sys/mman.h>
 typedef int kern_return_t;
 typedef unsigned int mach_msg_type_number_t, natural_t;
@@ -212,7 +213,7 @@ loop = loop[:loop.index('\n}\n')]
 assert loop.index('ios_top_hold_arena( &top_addr') < loop.index('if (!top_size && arena_size_cap') \
     < loop.index('if (top_size) { addr = top_addr; size = top_size; goto sc_arena_placed; }') < loop.index('ios_sc_pa_hold_arena(')
 assert 'if (top_size) { ios_top_hold_drop(); top_size = 0; i--; }' in loop
-assert sig.count('ios_in_fex_heap_band( fa )') == 2 and len(re.findall(r'>= 0x7C00000000ULL', sig)) == 1
+assert sig.count('ios_in_fex_arena( fa )') == 2   # follows ios_fex_arena_base_unix/end_unix, wherever the arena is
 print('PASS: the arena loop and the fault handler')
 
 proc = (root / 'build/ntdll-unix/process_ios.c').read_text()

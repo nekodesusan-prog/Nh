@@ -25,14 +25,18 @@ private enum StikJIT {
         case preparationFailed(reason: String)
         case ready(DeviceSecurityState)
     }
+    struct Configuration {
+        init(rsdPort: UInt16) {}
+        static var `default`: Configuration { Configuration(rsdPort: 49152) }
+    }
 
     static var isTXMPresent: Bool? { nil }
-    static func prepareDevice(pairingFile: URL, paths: DDIPaths,
+    static func prepareDevice(pairingFile: URL, paths: DDIPaths, configuration: Configuration,
                               progress: (PreparationStage) -> Void) -> JITReadiness {
         .unreachable(reason: "Built-in JIT is available only on a physical device.")
     }
     static func enableJIT(targetPID: Int32, pairingFile: URL, ddiPaths: DDIPaths,
-                          script: Script, forceScript: Bool,
+                          configuration: Configuration, script: Script, forceScript: Bool,
                           preparationProgress: (PreparationStage) -> Void,
                           progress: (String) -> Void) throws {
         throw NSError(domain: "MadeiraJITHelper", code: 100,
@@ -40,12 +44,29 @@ private enum StikJIT {
                         "Built-in JIT is available only on a physical device."])
     }
     static func resetCachedDDI(at paths: DDIPaths) throws {}
+    static func isDDIMounted(pairingFile: URL, configuration: Configuration) throws -> Bool { false }
 }
 #endif
 
 private enum MadeiraJITWork {
     /// One request at a time, as the XPC handler ran them before.
     static let queue = DispatchQueue(label: "com.willfaust.madeora.jit-helper")
+
+    /// Another preparation may install the cryptex after StikJIT's initial check.
+    /// Verify that it is now mounted, then retry the normal operation just once.
+    static func retryInstalledCryptex<T>(verifyMounted: () throws -> Bool,
+                                        operation: () throws -> T) throws -> T {
+        do { return try operation() }
+        catch {
+            let message = error.localizedDescription.lowercased()
+            guard message.contains("cryptexd("), message.contains("routine: \"install\""),
+                  message.contains("system: cryptex already exists:"),
+                  message.contains("com.apple.security.cryptex: 17)"),
+                  (try? verifyMounted()) == true else { throw error }
+            NSLog("[MadeiraJIT] DDI cryptex already installed and mounted; retrying once")
+            return try operation()
+        }
+    }
 
     static func handle(_ request: MadeiraJITRequest) -> MadeiraJITRequest.Response {
         let manager = FileManager.default
@@ -66,19 +87,32 @@ private enum MadeiraJITWork {
                 throw NSError(domain: "MadeiraJITHelper", code: 1,
                               userInfo: [NSLocalizedDescriptionKey: "The pairing file was not provided."])
             }
+            // iOS 27.0.1 moved Remote Pairing off StikJIT's fixed 49152; Madeira looks the
+            // port up over Bonjour (RemotePairingPort) and sends it with the request.
+            let configuration = request.rsdPort.map { StikJIT.Configuration(rsdPort: $0) } ?? .default
+            NSLog("[MadeiraJIT] remote pairing port %d", Int(request.rsdPort ?? 49152))
             let pairingURL = root.appendingPathComponent("pairingFile-\(UUID().uuidString).plist")
             try pairingData.write(to: pairingURL, options: .atomic)
             defer { try? manager.removeItem(at: pairingURL) }
 
             switch request.operation {
             case .prepare:
-                let readiness = StikJIT.prepareDevice(
-                    pairingFile: pairingURL, paths: paths,
-                    progress: { NSLog("[MadeiraJIT] prepare: %@", String(describing: $0)) })
+                let readiness = try retryInstalledCryptex(verifyMounted: {
+                    try StikJIT.isDDIMounted(pairingFile: pairingURL, configuration: configuration)
+                }) {
+                    let state = StikJIT.prepareDevice(
+                        pairingFile: pairingURL, paths: paths, configuration: configuration,
+                        progress: { NSLog("[MadeiraJIT] prepare: %@", String(describing: $0)) })
+                    if case .preparationFailed(let reason) = state {
+                        throw NSError(domain: "MadeiraJITHelper", code: 3,
+                                      userInfo: [NSLocalizedDescriptionKey: reason])
+                    }
+                    return state
+                }
                 switch readiness {
                 case .ready(let security):
                     return .init(success: true,
-                                 message: "LocalDevVPN is reachable and the Developer Disk Image is ready.",
+                                 message: "This device is reachable and the Developer Disk Image is ready.",
                                  txmPresent: security.isTXMPresent)
                 case .unreachable(let reason), .preparationFailed(let reason):
                     return .init(success: false, message: reason,
@@ -96,20 +130,25 @@ private enum MadeiraJITWork {
                                   userInfo: [NSLocalizedDescriptionKey:
                                     "The target process or Madeira JIT script was not provided."])
                 }
-                try StikJIT.enableJIT(
-                    targetPID: targetPID,
-                    pairingFile: pairingURL,
-                    ddiPaths: paths,
-                    script: .customBase64(scriptBase64),
-                    forceScript: true,
-                    preparationProgress: {
-                        NSLog("[MadeiraJIT] prepare: %@", String(describing: $0))
-                    },
-                    progress: { NSLog("[MadeiraJIT] %@", $0) })
+                try retryInstalledCryptex(verifyMounted: {
+                    try StikJIT.isDDIMounted(pairingFile: pairingURL, configuration: configuration)
+                }) {
+                    try StikJIT.enableJIT(
+                        targetPID: targetPID,
+                        pairingFile: pairingURL,
+                        ddiPaths: paths,
+                        configuration: configuration,
+                        script: .customBase64(scriptBase64),
+                        forceScript: true,
+                        preparationProgress: {
+                            NSLog("[MadeiraJIT] prepare: %@", String(describing: $0))
+                        },
+                        progress: { NSLog("[MadeiraJIT] %@", $0) })
+                }
                 return .init(success: true,
                              message: "Madeira detached cleanly from its built-in JIT helper.",
                              txmPresent: StikJIT.isTXMPresent)
-            case .resetDDI, .probe:
+            case .resetDDI, .probe, .reopen:
                 preconditionFailure("Handled above")
             }
         } catch {
@@ -129,6 +168,17 @@ final class MadeiraJITHelperHandler: NSObject, NSExtensionRequestHandling {
         let info = (context.inputItems.first as? NSExtensionItem)?.userInfo
         let data = info?[MadeiraJITRequest.itemKey] as? Data
         let request = data.flatMap { try? JSONDecoder().decode(MadeiraJITRequest.self, from: $0) }
+        // self-reopen: this work goes on after Madeira has ended. iOS ends an extension whose app is gone with
+        // SIGTERM and suspends one that nothing holds up; the expiring activity holds it.
+        if let request, request.operation == .reopen {
+            signal(SIGTERM, SIG_IGN)
+            ProcessInfo.processInfo.performExpiringActivity(withReason: "reopen") { expired in
+                guard !expired else { return }
+                Self.reply(MadeiraReopenWork.run(request), to: context)
+                signal(SIGTERM, SIG_DFL)
+            }
+            return
+        }
         // ml1310: the probe never waits behind a running enable request (that one lasts
         // as long as the debugger does), so it has its own queue.
         let queue = request?.operation == .probe ? DispatchQueue.global(qos: .utility) : MadeiraJITWork.queue
@@ -142,10 +192,49 @@ final class MadeiraJITHelperHandler: NSObject, NSExtensionRequestHandling {
                 response = .init(success: false, message: "Madeira's JIT helper received no request.",
                                  txmPresent: nil)
             }
-            let item = NSExtensionItem()
-            item.userInfo = [MadeiraJITRequest.Response.itemKey: (try? JSONEncoder().encode(response)) ?? Data()]
-            context.completeRequest(returningItems: [item], completionHandler: nil)
+            Self.reply(response, to: context)
         }
+    }
+
+    private static func reply(_ response: MadeiraJITRequest.Response, to context: NSExtensionContext) {
+        let item = NSExtensionItem()
+        item.userInfo = [MadeiraJITRequest.Response.itemKey: (try? JSONEncoder().encode(response)) ?? Data()]
+        context.completeRequest(returningItems: [item], completionHandler: nil)
+    }
+}
+
+/// self-reopen: opens Madeira again once its process has ended (MadeiraReopen, app/Madeira/JITBuiltInHost.swift).
+/// The work itself is madeira_rppairing_reopen_app (build/rppairing-ios). That this process has to outlive its app,
+/// and how, is from Slashplayed (Copyright (c) 2026 Straw Dynamics, MIT; THIRD-PARTY-NOTICES.md).
+private enum MadeiraReopenWork {
+    static func run(_ request: MadeiraJITRequest) -> MadeiraJITRequest.Response {
+#if targetEnvironment(simulator)
+        return .init(success: false, message: "Madeira can open itself again only on a physical device.", txmPresent: nil)
+#else
+        guard let pid = request.targetPID, let bundleID = request.bundleID,
+              let pairing = request.pairingData, !pairing.isEmpty else {
+            return .init(success: false, message: "The request to open Madeira again was incomplete.", txmPresent: nil)
+        }
+        let name = NSString(string: MadeiraJITRequest.reopenReadyName(pid: pid, bundleID: bundleID))
+        var newPID: UInt32 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        let status = pairing.withUnsafeBytes { bytes in
+            madeira_rppairing_reopen_app(
+                bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, "10.7.0.1", request.rsdPort ?? 49152,
+                bundleID, pid,
+                { context in
+                    guard let context else { return }
+                    let name = Unmanaged<NSString>.fromOpaque(context).takeUnretainedValue()
+                    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                                         CFNotificationName(name as CFString), nil, nil, true)
+                },
+                Unmanaged.passUnretained(name).toOpaque(), &newPID, &error)
+        }
+        let message = withExtendedLifetime(name) { error.map { String(cString: $0) } ?? "Madeira is open again as pid \(newPID)." }
+        madeira_rppairing_string_free(error)
+        NSLog("[MadeiraJIT] self-reopen status=%d: %@", status, message)
+        return .init(success: status == 0, message: message, txmPresent: nil)
+#endif
     }
 }
 

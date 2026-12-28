@@ -54,9 +54,11 @@ if addons.exists():
 else:
     print('SKIP: wine submodule not checked out, appwiz.cpl not compared')
 
-check('WineMonoInstaller.sha256(of: temp) == pin.sha256' in gecko, 'each download is checked before it is kept')
-check('allowsExpensiveNetworkAccess = false' in gecko and 'allowsConstrainedNetworkAccess = false' in gecko
-      and gecko.index('if automatic {') < gecko.index('allowsExpensiveNetworkAccess = false'),
+check('WineMonoInstaller.sha256(of: partial) == pin.sha256' in gecko, 'each download is checked before it is kept')
+fetcher = (app / 'RuntimeDownload.swift').read_text(encoding='utf-8')   # (runtime-download-resume)
+check('allowsExpensiveNetworkAccess = false' in fetcher and 'allowsConstrainedNetworkAccess = false' in fetcher
+      and fetcher.index('if wifiOnly {') < fetcher.index('allowsExpensiveNetworkAccess = false')
+      and 'quiet = automatic' in gecko and 'wifiOnly: quiet' in gecko,
       'the automatic download is Wi-Fi only (no cellular, no Low Data Mode)')
 check('"wine-gecko-removed"' in gecko and '!UserDefaults.standard.bool(forKey: "wine-gecko-removed")' in gecko,
       'after Remove it is not downloaded again on its own')
@@ -70,7 +72,8 @@ check('setenv("HOME", g_prefix_path, 1);' in bridge, 'HOME (Wine\'s WINEHOMEDIR)
 check('madeira_link_wine_mono(fm, prefix, bundlePath);\n            madeira_link_wine_gecko(fm, prefix);' in bridge,
       'linked every session, next to Wine Mono')
 check('WineGeckoModel.shared.installAutomatically()' in main, 'the app starts the automatic download')
-check('WineGeckoSettingsSection()' in library, 'Settings shows Web pages in programs')
+# One UI (Nov 10): the long Settings page is gone; the section is on the Runtimes page.
+check('WineGeckoSettingsSection()' in (app / 'SettingsPages.swift').read_text(encoding='utf-8'), 'Settings shows Web pages in programs')
 check(pbx.count('/* WineGecko.swift in Sources */') == 2 and pbx.count('/* WineGecko.swift */ = {isa = PBXFileReference') == 1,
       'WineGecko.swift is in the Xcode project and its Sources phase')
 

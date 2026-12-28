@@ -171,6 +171,7 @@ final class SteamWorkshopModel: ObservableObject {
             try await Task.detached(priority: .userInitiated) {
                 try? FileManager.default.removeItem(at: SteamWorkshopRecord.itemFolder(appID: appID, itemID: item.id, steamApps: steamApps))
                 try? FileManager.default.removeItem(at: SteamWorkshopRecord.journalFolder(appID: appID, itemID: item.id, steamApps: steamApps))
+                try? FileManager.default.removeItem(at: SteamWorkshopRecord.updateFolder(appID: appID, itemID: item.id, steamApps: steamApps))
                 var record = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps)
                 guard record.entries[item.id] != nil else { return }
                 record.entries[item.id] = nil
@@ -186,8 +187,14 @@ final class SteamWorkshopModel: ObservableObject {
 
     // MARK: Downloads
 
+    /// (move-workshop) A game's Workshop items move with it (GameMover.move). `env.MADEIRA_MOVE_WORKSHOP = 0`: they stay
+    /// behind and have to be downloaded again, as before.
+    static var movesAlong: Bool { MadeiraConfig.flag("MADEIRA_MOVE_WORKSHOP") }
+    var downloading: Bool { worker != nil || !queue.isEmpty }
+
     func download(_ item: SteamWorkshopItem, appID: UInt32) {
         guard item.downloadable, steamApps(appID) != nil else { return }
+        if Self.movesAlong, GameMover.shared.moving != nil { error = "Wait for the file operation to finish."; return }
         if case .active = jobs[item.id] { return }
         if jobs[item.id] == .queued { return }
         var item = item
@@ -237,13 +244,24 @@ final class SteamWorkshopModel: ObservableObject {
         let appID = item.appID
         guard let steamApps = steamApps(appID) else { jobs[item.id] = nil; return }
         jobs[item.id] = .active(SteamDownloadProgress())
-        let folder = SteamWorkshopRecord.itemFolder(appID: appID, itemID: item.id, steamApps: steamApps)
-        let journal = SteamWorkshopRecord.journalFolder(appID: appID, itemID: item.id, steamApps: steamApps)
+        var folder = SteamWorkshopRecord.itemFolder(appID: appID, itemID: item.id, steamApps: steamApps)
+        var journal = SteamWorkshopRecord.journalFolder(appID: appID, itemID: item.id, steamApps: steamApps)
+        let update = SteamWorkshopUpdate(item, appID: appID, steamApps: steamApps)
+        var staged = false
         let previous = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps).entries[item.id]
         do {
+            try await Task.detached(priority: .userInitiated) { try update.recover() }.value
             // A new version replaces the item's files, as Valve's client does.
             if let previous, previous.installed, previous.manifest != item.content || item.content == 0 {
-                try? FileManager.default.removeItem(at: folder)
+                if SteamSignIn.flag("MADEIRA_WORKSHOP_KEEP_OLD", default: true), FileManager.default.fileExists(atPath: folder.path) {
+                    try await Task.detached(priority: .userInitiated) { try update.prepare() }.value
+                    folder = update.files
+                    journal = update.journal
+                    staged = true
+                    SteamLog.event("[steam-workshop] update app=\(appID) item=\(item.id): the old version stays until the new one is complete")
+                } else {
+                    try? FileManager.default.removeItem(at: folder)
+                }
             }
             let size: UInt64
             if item.content != 0 && item.fileURL.isEmpty {
@@ -258,6 +276,7 @@ final class SteamWorkshopModel: ObservableObject {
             }
             try Task.checkCancellation()
             let accountID = steam.workshopAccountID
+            let swap = staged
             try await Task.detached(priority: .userInitiated) {
                 var record = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps)
                 var entry = record.entries[item.id] ?? SteamWorkshopRecord.Entry()
@@ -268,7 +287,9 @@ final class SteamWorkshopModel: ObservableObject {
                 entry.timeTouched = UInt32(Date().timeIntervalSince1970)
                 if entry.subscribedBy == 0 { entry.subscribedBy = accountID }
                 record.entries[item.id] = entry
-                try record.write(steamApps: steamApps)
+                let complete = record
+                if swap { try update.commit { try complete.write(steamApps: steamApps) } }
+                else { try complete.write(steamApps: steamApps) }
             }.value
             jobs[item.id] = nil
             SteamLog.event("[steam-workshop] installed app=\(appID) item=\(item.id) bytes=\(size) legacy=\(item.content == 0 || !item.fileURL.isEmpty ? 1 : 0)")
@@ -426,12 +447,14 @@ struct SteamWorkshopSections: View {
             } label: {
                 Label("Browse the Workshop", systemImage: "magnifyingglass")
             }.disabled(!steam.workshopReady || !installed)
+            .padLink("ws-browse", when: steam.workshopReady && installed) { SteamWorkshopBrowseView(appID: appID, title: title) }
             if !pending.isEmpty {
                 Button {
                     model.downloadAll(appID)
                 } label: {
                     Label(pending.count == 1 ? "Download 1 item" : "Download \(pending.count) items", systemImage: "arrow.down.circle")
                 }.disabled(!steam.workshopReady)
+                .padRow("ws-download-all", when: steam.workshopReady) { model.downloadAll(appID) }
             }
             if let url = URL(string: "https://steamcommunity.com/app/\(appID)/workshop/") {
                 Link(destination: url) { Label("Open the Workshop in Safari", systemImage: "safari") }
@@ -472,6 +495,11 @@ struct SteamWorkshopSections: View {
         let onDisk = model.isOnDisk(item, appID: appID)
         let job = model.jobs[item.id]
         SteamWorkshopItemRow(item: item, appID: appID)
+            // A on an item (pad-pages): stop its download, else download or update it, the row's first
+            // action; the rest stay in its menu and swipes, by touch.
+            .padRow("ws-item-\(item.id)", when: job != nil || (steam.workshopReady && item.downloadable && (!onDisk || model.record(appID).needsUpdate(item)))) {
+                if job != nil { model.cancel(item.id) } else { model.download(item, appID: appID) }
+            }
             .contextMenu { actions(item, subscribed: subscribed, onDisk: onDisk, job: job) }
             .swipeActions(edge: .trailing) {
                 if subscribed {
@@ -537,6 +565,8 @@ struct SteamWorkshopBrowseView: View {
     @State private var items: [SteamWorkshopItem] = []
     @State private var total = 0
     @State private var page: UInt32 = 0
+    /// Counts the loads: only the last one started may fill the list.
+    @State private var turn = 0
     @State private var loading = false
     @State private var failure: String?
 
@@ -599,15 +629,22 @@ struct SteamWorkshopBrowseView: View {
         if reset { items = []; total = 0; page = 0 }
         loading = true
         failure = nil
-        defer { loading = false }
+        // (workshop-browse-order) A request is not stopped by a new choice under Show: the answer to the old one is dropped.
+        // Off: env.MADEIRA_WORKSHOP_BROWSE_ORDER = 0.
+        turn += 1
+        let mine = turn
+        func outdated() -> Bool { mine != turn && MadeiraConfig.flag("MADEIRA_WORKSHOP_BROWSE_ORDER") }
+        defer { if !outdated() { loading = false } }
         do {
             let next = page + 1
             let result = try await model.browse(appID, order: order, text: search, page: next)
+            if outdated() { return }
             let known = Set(items.map(\.id))
             items += result.items.filter { !known.contains($0.id) }
             total = result.items.isEmpty ? items.count : result.total
             page = next
         } catch {
+            if outdated() { return }
             failure = (error as? SteamWorkshopModel.Refused)?.errorDescription ?? SteamSignIn.message(error)
             page = max(page, 1)
         }

@@ -64,6 +64,16 @@ import SwiftUI
     private static var storeURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("epic-cloud-sync.json")
     }
+    /// (epic-saves-gone) Off: env.MADEIRA_EPIC_SAVES_GONE = 0.
+    private static var savesGone: Bool { SteamSignIn.flag("MADEIRA_EPIC_SAVES_GONE", default: true) }
+    /// (epic-saves-gone) Uninstalled: what was in sync then says nothing about a later install, whose new start would
+    /// count as this device's newer save. The next check compares afresh: no saves here means download, others ask.
+    func forget(_ app: String) {
+        guard Self.savesGone, records[app]?.baseline != nil else { return }
+        records[app]?.baseline = nil
+        persist()
+    }
+
     private func persist() {
         guard let data = try? JSONEncoder().encode(records) else { return }
         try? FileManager.default.createDirectory(at: Self.storeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -155,7 +165,8 @@ import SwiftUI
             throw EpicContentError.invalid("The account or game session changed. Try sync again when no game is running.")
         }
         let deviceMap = Dictionary(device.map { ($0.path, $0.sha) }, uniquingKeysWith: { a, _ in a })
-        let verdict = EpicSavePlanner.decide(device: deviceMap, cloud: latest?.snapshot.files, baseline: records[app]?.baseline)
+        let verdict = EpicSavePlanner.decide(device: deviceMap, cloud: latest?.snapshot.files, baseline: records[app]?.baseline,
+                                             askWhenGone: Self.savesGone)
         return Looked(context: context, device: device, latest: latest, verdict: verdict)
     }
 
@@ -347,6 +358,8 @@ struct EpicCloudSection: View {
         }
     }
 
+    /// The rows act from the controller only when the section is not greyed out (pad-pages).
+    private var rowsOn: Bool { !(installer.sessionRunning || cloud.isBusy) }
     @ViewBuilder private func rows(_ state: EpicCloud.State) -> some View {
         switch state.phase {
         case .idle, .checking:
@@ -357,7 +370,8 @@ struct EpicCloudSection: View {
             HStack(spacing: 10) { ProgressView(); Text("Uploading saves…").foregroundStyle(.secondary) }
         case .failed(let message):
             Text(message).font(.callout).foregroundStyle(.orange)
-            Button("Try again") { Task { await cloud.check(appName, automatic: false) } }
+            Button("Try Again") { Task { await cloud.check(appName, automatic: false) } }
+                .padRow("ecloud-try-again", when: rowsOn) { Task { await cloud.check(appName, automatic: false) } }
         case .unsupported:
             EmptyView()
         case .ready:
@@ -375,32 +389,42 @@ struct EpicCloudSection: View {
             }.font(.caption).foregroundStyle(.secondary)
             Text("Nothing is changed until you choose which to keep.").font(.caption).foregroundStyle(.secondary)
             Button("Keep Epic's saves…") { confirmCloud = true }
+                .padRow("ecloud-keep-epic-s-saves", when: rowsOn) { confirmCloud = true }
+                .storeAsk(confirmCloud) { confirmCloud = false }
                 .confirmationDialog("Use Epic's saves on this device? The files they replace are copied to Files › Madeira › Epic Cloud Backups first.",
                                     isPresented: $confirmCloud, titleVisibility: .visible) {
                     Button("Use Epic's saves", role: .destructive) { Task { await cloud.resolve(appName, useCloud: true) } }
                     Button("Cancel", role: .cancel) {}
                 }
+            if state.deviceFiles > 0 {   // (epic-saves-gone) none here: nothing to keep
             Button("Keep this device's saves…") { confirmDevice = true }
+                .padRow("ecloud-keep-this-device-s-saves", when: rowsOn) { confirmDevice = true }
+                .storeAsk(confirmDevice) { confirmDevice = false }
                 .confirmationDialog("Upload this device's saves as Epic's newest snapshot? Other devices will get them. The older snapshots stay in the cloud.",
                                     isPresented: $confirmDevice, titleVisibility: .visible) {
                     Button("Upload this device's saves", role: .destructive) { Task { await cloud.resolve(appName, useCloud: false) } }
                     Button("Cancel", role: .cancel) {}
                 }
+            }
         case .upload:
             Label("This device has newer saves", systemImage: "icloud.and.arrow.up").foregroundStyle(.secondary)
             summary(state)
             Button("Sync now") { Task { await cloud.syncNow(appName) } }
+                .padRow("ecloud-sync-now", when: rowsOn) { Task { await cloud.syncNow(appName) } }
         case .download:
             Label("Epic's cloud has newer saves", systemImage: "icloud.and.arrow.down").foregroundStyle(.secondary)
             summary(state)
             Button("Sync now") { Task { await cloud.syncNow(appName) } }
+                .padRow("ecloud-sync-now-2", when: rowsOn) { Task { await cloud.syncNow(appName) } }
         case .empty:
             Text("No saves in Epic's cloud or on this device for this game.").foregroundStyle(.secondary)
             Button("Sync now") { Task { await cloud.syncNow(appName) } }
+                .padRow("ecloud-sync-now-3", when: rowsOn) { Task { await cloud.syncNow(appName) } }
         default:
             Label("In sync", systemImage: "checkmark.icloud").foregroundStyle(.secondary)
             summary(state)
             Button("Sync now") { Task { await cloud.syncNow(appName) } }
+                .padRow("ecloud-sync-now-4", when: rowsOn) { Task { await cloud.syncNow(appName) } }
         }
         if let note = state.note { Text(note).font(.caption).foregroundStyle(.secondary) }
     }

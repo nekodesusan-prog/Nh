@@ -15,22 +15,27 @@ command -v brew >/dev/null || die "Homebrew is required: https://brew.sh"
 command -v python3 >/dev/null || die "python3 is required (ships with Xcode command-line tools)."
 
 log "Installing build dependencies"
-brew install cmake ninja meson pkg-config autoconf automake libtool bison flex sevenzip llvm
+brew install cmake ninja meson pkg-config autoconf automake libtool bison flex sevenzip llvm protobuf
 export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$PATH"
 
 log "Checking out submodules"
+# shellcheck source=build/rpmalloc-mirror.sh
+. "$ROOT/tools/build/rpmalloc-mirror.sh"
 git -C "$ROOT" submodule update --init --recursive
 
 log "Validating bundled Wine prefix"
 bash "$ROOT/tools/check-prefix-template.sh" "$ROOT/app/Madeira/prefix-template.tar.gz"
 
 "$ROOT/tools/build/setup-llvm-mingw.sh"
+bash "$ROOT/build/xgameruntime/build.sh"
+bash "$ROOT/build/webwindow/build.sh"
 # Madeira Dock: without dockhost.exe in the bundle the app hides Dock and the Steam library.
 log "Building Madeira Dock"
 "$ROOT/build/madeira-dock/build.sh"
 "$ROOT/tools/build/build-wine.sh"
 "$ROOT/tools/build/build-fex-ios.sh"
 "$ROOT/build/rppairing-ios/build.sh"
+bash "$ROOT/build/xodus-ios/build.sh"
 "$ROOT/tools/build/build-freetype-ios.sh"
 
 log "Building GnuTLS stack for iOS"
@@ -54,6 +59,8 @@ xcodebuild -downloadComponent MetalToolchain >/dev/null 2>&1 || true
 "$ROOT/tools/build/build-dxmt-ios.sh"
 "$ROOT/tools/build/prepare-vcruntime.sh"
 "$ROOT/build/stage-licenses.sh"
+"$ROOT/tools/fetch-soundfont.sh"
+"$ROOT/tools/stage-icu-data.sh"
 
 log "Building and verifying the bundled runtime components"
 # Local builds rebuild from source. CI may reuse only fully verified inputs.

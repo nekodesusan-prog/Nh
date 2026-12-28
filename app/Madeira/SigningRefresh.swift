@@ -221,6 +221,18 @@ enum SigningAccountStore {
         refused = false
         LogStore.shared.log("[signing] sign-in from the installer moved into the Keychain")
     }
+
+    /// With the refresh switched off: a sign-in an installer left is deleted, not kept in a
+    /// file that every Windows program and every backup of this device can read.
+    static func discardHandoff() {
+        guard FileManager.default.fileExists(atPath: handoff.path) else { return }
+        do {
+            try FileManager.default.removeItem(at: handoff)
+            LogStore.shared.log("[signing] refresh off: the sign-in an installer left was deleted")
+        } catch {
+            LogStore.shared.log("[signing] refresh off: the sign-in an installer left could not be deleted", level: .error)
+        }
+    }
 }
 
 // MARK: - Apple's developer portal
@@ -263,7 +275,9 @@ struct DeveloperPortal {
     private static let appGroupsFeature = "APG3427HIY"
     /// The client Apple's servers are told is asking: its own sign-in daemon.
     private static let clientHeaders = [
-        "X-Mme-Client-Info": "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+        // (signing-client-info) "Mac OS X;", not "macOS;": since Nov 20 2026 Apple answers 503 to the
+        // newer spelling (SideStore issue 1745). Off: the whole refresh, env.MADEIRA_SIGNING_REFRESH = 0 (its default).
+        "X-Mme-Client-Info": "<Mac15,7> <Mac OS X;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
         "User-Agent": "akd/1.0 CFNetwork/808.1.4",
         "X-Xcode-Version": "14.2 (14C18)",
         "X-Apple-App-Info": "com.apple.gs.xcode.auth",
@@ -497,16 +511,26 @@ struct DeveloperPortal {
     /// `env.MADEIRA_SIGNING_REFRESH = 1` brings all of it back.
     nonisolated static var enabled: Bool { MadeiraConfig.flag("MADEIRA_SIGNING_REFRESH", fallback: false) }
 
+    /// (signing-expiry-warning) With the refresh off, Madeira still says when its weekly signing is
+    /// about to run out: a "Signing" row in Settings and, from `offerDays` before, one alert a day
+    /// over the library that tells the player to refresh it where they installed it. It never signs
+    /// in and never asks Apple for anything. `env.MADEIRA_SIGNING_WARNING = 0` hides both.
+    nonisolated static var warningEnabled: Bool { MadeiraConfig.flag("MADEIRA_SIGNING_WARNING") }
+
     /// Madeira refreshes by itself from this many days before the signing runs out, and
     /// offers it from `offerDays`.
     static let automaticDays = 5
     static let offerDays = 2
-    /// The device's remote-pairing port through LocalDevVPN, as StikJIT reaches it.
-    nonisolated static let devicePort: UInt16 = 49152
+    /// The device's remote-pairing port through LocalDevVPN is looked up for each install
+    /// (RemotePairingPort, JITNetwork.swift): iOS 27.0.1 moved it off the fixed 49152.
 
     nonisolated static let signInRefusedMessage = "Apple no longer accepts Madeira's sign-in. "
         + "Sign in with your Apple ID under Settings › Signing, or install Madeira again with SideInstaller."
     nonisolated static let unreachableMessage = "Madeira couldn't reach this device. Connect LocalDevVPN, then try again."
+    /// (jit-wireguard) What is shown for it: names WireGuard where LocalDevVPN is not installed.
+    static var unreachableWords: String {
+        JITVPN.words(unreachableMessage, "Madeira couldn't reach this device. Use Wi-Fi, open SideStore, turn on its tunnel in WireGuard, then try again.")
+    }
 
     private static let renewedUntilKey = "madeiraSigningRenewedUntil"
     private static let renewedForKey = "madeiraSigningRenewedFor"
@@ -525,6 +549,8 @@ struct DeveloperPortal {
         /// The signing is about to run out and Madeira could not refresh it by itself.
         case expiring
         case failed(String)
+        /// (signing-expiry-warning) The refresh is off: refresh it in the app that installed it.
+        case reminder
     }
 
     /// When this copy stops opening; nil when its signing does not run out weekly, or
@@ -611,9 +637,35 @@ struct DeveloperPortal {
         guard account != nil, let days = daysLeft, !working else { return }
         // A refresh that failed is not tried again for six hours; one that could not
         // start (no LocalDevVPN) costs nothing and is.
-        let rested = Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: Self.attemptedKey) > 6 * 3600
+        let since = Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: Self.attemptedKey)
+        let rested = since > 6 * 3600 || (-since > 6 * 3600 && MadeiraConfig.flag("MADEIRA_HUNT2_CLOCK"))      // (hunt2-clock) also after the clock was ahead and is right again. Off: env.MADEIRA_HUNT2_CLOCK = 0
         if days <= Self.automaticDays, !signInRefused, rested, refresh(automatic: true) { return }
         offerIfDue()
+    }
+
+    /// (signing-expiry-warning) The library is on screen and the refresh is off: from `offerDays`
+    /// before the weekly signing runs out, once a day, say so. Uses the same once-a-day key as the offer.
+    func warnIfDue() {
+        guard !Self.enabled, Self.warningEnabled else { return }
+        update()
+        guard let days = daysLeft, days <= Self.offerDays, prompt == nil, !signingIn,
+              !OnboardingModel.shared.presented else { return }
+        let today = Int(Date().timeIntervalSince1970 / 86400)
+        guard UserDefaults.standard.integer(forKey: Self.offeredKey) != today else { return }
+        UserDefaults.standard.set(today, forKey: Self.offeredKey)
+        LogStore.shared.log("[signing] expiry reminder shown days-left=\(days)")
+        prompt = .reminder
+    }
+
+    /// (signing-expiry-warning) The Settings row's value: "Expires in 5 days", "Expires tomorrow".
+    var expiryText: String {
+        switch daysLeft {
+        // A weekly copy past its own date was renewed by another app, which does not say until when.
+        case nil: return weekly ? L("Renewed by the app that installed it") : L("Doesn't expire soon")
+        case 0: return L("Expires today")
+        case 1: return L("Expires tomorrow")
+        case let days?: return String(format: L("Expires in %@ days"), String(days))
+        }
     }
 
     private func offerIfDue() {
@@ -656,7 +708,7 @@ struct DeveloperPortal {
         guard let pairing = try? JITPairingFileStore.data() else {
             return stop("Madeira has no pairing file for this device. Set up Built-in StikJIT under JIT setup, then refresh.")
         }
-        guard LoopbackProbe.vpnInterfaceUp else { return stop(Self.unreachableMessage, unreachable: true) }
+        guard LoopbackProbe.vpnInterfaceUp else { return stop(Self.unreachableWords, unreachable: true) }
 
         deviceUnreachable = false
         status = .working("Asking Apple for a new profile…")
@@ -684,8 +736,8 @@ struct DeveloperPortal {
                     SigningAccountStore.refused = true
                     signInRefused = true
                 }
-                if case InstallFailure.unreachable = error { deviceUnreachable = true }
-                let message = error.localizedDescription
+                var message = error.localizedDescription
+                if case InstallFailure.unreachable = error { deviceUnreachable = true; message = Self.unreachableWords }
                 status = .failed(message)
                 LogStore.shared.log("[signing] refresh failed: \(Self.logged(error))", level: .error)
                 if automatic { offerIfDue() } else { prompt = .failed(message) }
@@ -730,6 +782,7 @@ struct DeveloperPortal {
 
     /// Installs the profile through the pairing file's tunnel. Blocking, so off the main thread.
     nonisolated private static func install(_ profile: Data, pairing: Data) async throws {
+        let devicePort = await RemotePairingPort.resolve()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 var message: UnsafeMutablePointer<CChar>?
@@ -773,10 +826,10 @@ struct SigningSettingsSection: View {
     private var footer: String {
         let weekly = "Madeira was signed with a free Apple ID, so it stops opening when this runs out. "
         guard let account = signing.account else {
-            return weekly + "Refresh it with the app that installed it before then, or sign in with the Apple ID it was installed with and Madeira renews its own signing when it is open and LocalDevVPN is connected. Installed with SideInstaller, Madeira needs no sign-in."
+            return weekly + "Refresh it with the app that installed it before then, or sign in with the Apple ID it was installed with and Madeira renews its own signing when it is open and \(JITVPN.usesWireGuard ? "WireGuard" : "LocalDevVPN") is connected. Installed with SideInstaller, Madeira needs no sign-in."
         }
         let source = account.appleID == nil ? "the sign-in SideInstaller gave it" : "your Apple ID's sign-in"
-        return weekly + "With \(source) (a token for Apple's developer service, not your password, kept in this device's Keychain), Madeira renews its own signing when it is open and LocalDevVPN is connected. It asks Apple and an anisette server, \(account.anisetteServers.first.flatMap { URL(string: $0)?.host } ?? "the one it was given") first."
+        return weekly + "With \(source) (a token for Apple's developer service, not your password, kept in this device's Keychain), Madeira renews its own signing when it is open and \(JITVPN.usesWireGuard ? "WireGuard" : "LocalDevVPN") is connected. It asks Apple and an anisette server, \(account.anisetteServers.first.flatMap { URL(string: $0)?.host } ?? "the one it was given") first."
     }
 
     var body: some View {
@@ -792,6 +845,7 @@ struct SigningSettingsSection: View {
                     } label: {
                         Label(signing.account == nil ? "Sign in with Apple ID…" : "Sign in again…", systemImage: "person.crop.circle")
                     }
+                    .padRow("sign-apple-id") { signing.signingIn = true }
                 }
                 if let appleID = signing.account?.appleID {
                     LabeledContent("Apple ID", value: appleID)
@@ -808,9 +862,13 @@ struct SigningSettingsSection: View {
                         }
                     }
                     .disabled(signing.working || signing.signInRefused || !signing.weekly)
+                    .padRow("sign-refresh", when: !(signing.working || signing.signInRefused || !signing.weekly)) { signing.refresh() }
                     if case .failed(let message) = signing.status {
                         Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                        if signing.deviceUnreachable { Button(LocalDevVPN.actionTitle) { LocalDevVPN.open() } }
+                        if signing.deviceUnreachable {
+                            Button(JITVPN.actionTitle) { JITVPN.open() }.padRow("sign-vpn") { JITVPN.open() }
+                        }
+
                     } else if signing.status == .refreshed {
                         Label("Refreshed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                     }
@@ -838,10 +896,14 @@ struct SigningRefreshOffer: ViewModifier {
 
     private var message: String {
         if case .failed(let why) = signing.prompt { return why }
+        if signing.prompt == .reminder {
+            return L("Refresh Madeira in the app you installed it with (SideStore, AltStore or your signer) before then. If it runs out, Madeira won't open until you refresh it.")
+                + " " + L("If you have refreshed it there since you installed it, the date there is the right one: Madeira can't see it.")
+        }
         if signing.signInRefused { return SigningRefresh.signInRefusedMessage }
         return LoopbackProbe.vpnInterfaceUp
             ? "Madeira can renew it for another \(SigningProfile.week) days."
-            : "Connect LocalDevVPN and come back: Madeira then renews it for another \(SigningProfile.week) days."
+            : "Connect \(JITVPN.usesWireGuard ? "WireGuard" : "LocalDevVPN") and come back: Madeira then renews it for another \(SigningProfile.week) days."
     }
 
     /// What the alert offers besides closing it: a sign-in when Apple turned the last one
@@ -856,15 +918,17 @@ struct SigningRefreshOffer: ViewModifier {
     func body(content: Content) -> some View {
         // Switched off (SigningRefresh.enabled), nothing starts a refresh or sets a prompt.
         content
-            .onAppear { if SigningRefresh.enabled { signing.libraryAppeared() } }
+            .onAppear { if SigningRefresh.enabled { signing.libraryAppeared() } else { signing.warnIfDue() } }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                if SigningRefresh.enabled { signing.libraryAppeared() }
+                if SigningRefresh.enabled { signing.libraryAppeared() } else { signing.warnIfDue() }
             }
             .alert(title, isPresented: Binding(get: { signing.prompt != nil }, set: { if !$0 { signing.prompt = nil } })) {
-                if needsSignIn {
+                if signing.prompt == .reminder {
+                    // Only OK: nothing in Madeira renews it while the refresh is off.
+                } else if needsSignIn {
                     Button("Sign In…") { signing.signingIn = true }
                 } else if needsLocalDevVPN {
-                    Button(LocalDevVPN.actionTitle) { LocalDevVPN.open() }
+                    Button(JITVPN.actionTitle) { JITVPN.open() }
                 } else if signing.prompt == .expiring, !signing.signInRefused {
                     Button("Refresh Now") { signing.refresh() }
                 }

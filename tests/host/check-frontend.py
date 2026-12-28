@@ -38,7 +38,9 @@ exit report.
 Run from anywhere; needs `swift` and `cc` on PATH.
 """
 from pathlib import Path
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -79,6 +81,15 @@ func L(_ text: String) -> String { text }   // Library.swift's lookup; English h
 #if canImport(CoreGraphics)
 import CoreGraphics   // CGRect.width and friends: Foundation alone no longer re-exports them on macOS (Swift 6.4)
 #endif
+#if os(Windows)
+import ucrt
+// Windows hosts: the C runtime has _putenv_s, not POSIX setenv/unsetenv.
+@discardableResult func setenv(_ name: String, _ value: String, _ overwrite: Int32) -> Int32 {
+    if overwrite == 0, getenv(name) != nil { return 0 }
+    return _putenv_s(name, value) == 0 ? 0 : -1
+}
+@discardableResult func unsetenv(_ name: String) -> Int32 { _putenv_s(name, "") == 0 ? 0 : -1 }
+#endif
 #if canImport(Combine)
 import Combine
 #else
@@ -102,6 +113,29 @@ enum MadeiraConfig {
     static var game: String?   // stands in for the file MADEIRA_CFG_GAME names
     @discardableResult static func applyGame(_ text: String?) throws -> [String: String] { game = text; return [:] }
 }
+extension MadeiraConfig { static func parse(_ text: String) -> [String: String] { [:] } }
+struct GameProfile { let windowsPath: String; var text: String { "" } }
+enum TestDefaults {
+    static func autoOn(name: String, value: String, exe: String, steamAppID: Int?) -> Bool { false }   // dock-web-helper
+    static func applyForGame(exe: String, steamAppID: Int?) {}
+    static func logFixesForGame(_ lines: [String: String]) {}
+}
+enum ObeliskLinuxSession { static let bundledInThisBuild = false; static let bundled = false }
+enum GameEngines { static let any = false }   // (engine-switch) no engine registered here
+func jit_task_map_range(_ low: UnsafeMutablePointer<UInt64>, _ high: UnsafeMutablePointer<UInt64>) -> Bool { false }
+enum LogTrail {
+    static var ring = ""
+    static func began(_ entry: LibraryEntry, dock: Bool) {}
+    static func ending(_ words: String) {}
+    static func step(_ words: String) {}
+    static func inGameMenu(_ open: Bool) {}
+    static func clip(_ text: String, _ length: Int = 48) -> String { String(text.prefix(length)) }
+    static func pressed(_ command: String, ownsMenus: Bool, before: String) {}
+    static func pressedUnused(_ pressed: UInt32) {}
+}
+enum GameRecommendations {
+''' + block((root / 'app/Madeira/GameRecommendations.swift').read_text(), '    static func isRobloxStudio(') + r'''
+}
 enum LogLevel { case info, error }
 final class LogStore { static let shared = LogStore(); var lines: [String] = []; func log(_ s: String, level: LogLevel = .info) { lines.append(s) } }
 // Big Picture's library discovery is outside this launch-profile harness.
@@ -112,6 +146,7 @@ enum MadeiraDock {
 }
 enum SteamRuntimeFiles { static let relativeRoot = "Program Files (x86)/Steam" }
 enum ExternalDrives { static var steamLibraries: [String] { [] } }
+enum AmazonInstall { static func tag(_ id: String) -> String { id } }   // amazon-games-store: its own test is check-amazon-store.py
 enum ExternalSteamLibraries {
     static func add(paths: [String], to existing: Data?) throws -> Data {
         fatalError("Big Picture library writes are not part of this harness")
@@ -136,6 +171,17 @@ struct TouchControl: Codable, Equatable { var nx = 0.5 }
 enum ControlAction: Codable, Equatable, Hashable { case none }   // LibraryEntry.controllerBinds
 enum GamepadInput { static let keyboardMouseAvailable = true }   // LibraryEntry's per-game DirectInput choice
 struct GestureZone: Codable, Identifiable, Equatable { var id = UUID() }   // LibraryEntry.zones (GestureZones.swift)
+enum ScreenEffects { static func atLaunch(_ gameLines: [String: String]) {} }   // screen-fx: its own test is check-screen-effects.py
+enum VideoFrames { static var running = 0; static func atLaunch(_ gameLines: [String: String]) {} }   // video-frames: its own test is check-video-frames.py
+enum LosslessScaling {   // lossless-scaling: its own test is check-lossless-scaling.py
+    struct Control { var enabled = false, generated = 1, flow = 1.0, performance = true }
+    static func atLaunch(_ gameLines: [String: String], linux: Bool) {}
+    static var running = false
+    static func ended() {}
+    static func kept(_ frames: Int?) -> Int? { frames }
+}
+enum GraphicsPresets { static func atLaunch(entry: LibraryEntry) {} }   // graphics-presets: its own test is check-graphics-presets.py
+enum GodotStart { static func arguments(_ own: String, folder: URL, program: String, line: (String) -> String?) -> String? { nil } }   // godot-vulkan-off: its own test is check-godot-vulkan-off.py
 enum LibraryError: LocalizedError { case message(String) }
 func env(_ name: String) -> String? { getenv(name).map { String(cString: $0) } }
 '''
@@ -144,8 +190,11 @@ swift += block(pad_assist, 'struct PadAssistSettings: Codable, Equatable, Sendab
 swift += block(lib, 'struct LibraryEntry: Codable, Identifiable') + '\n'
 swift += block(lib, 'enum SyncEngine: String, CaseIterable, Identifiable') + '\n'
 swift += '\n'.join(l for l in display.splitlines() if not l.startswith('import ')) + '\n'
+# (pad-follow) LibraryController asks this switch before it repeats a held direction.
+swift += block((root / 'app/Madeira/PadHighlight.swift').read_text(), 'enum PadFollow {') + '\n'
 swift += block(lib, 'final class LibraryController: ObservableObject, @unchecked Sendable') + '\n'
 swift += r'''
+setvbuf(stdout, nil, _IONBF, 0)
 var failed = 0
 func expect(_ cond: Bool, _ what: String) { print((cond ? "PASS: " : "FAIL: ") + what); if !cond { failed += 1 } }
 
@@ -189,6 +238,44 @@ expect(env("MADEIRA_SCREEN_W") == "1560" && env("MADEIRA_SCREEN_H") == "720" && 
        "a screen-shape resolution is exported and published")
 expect((try? game.validate()) != nil, "a screen-shape resolution validates")
 game.resolution = "1280x720"; game.configureLaunch()
+
+// Foldables: on a device that has shown two screen shapes (a foldable), a new
+// entry follows the screen it starts on; a single-screen device stores the size.
+do {
+    let suite = "madeira-frontend-check-\(UUID().uuidString)"
+    ResolutionChoices.store = UserDefaults(suiteName: suite)!
+    let pad = ResolutionChoices.screen
+    let inner = ResolutionChoices.Screen(points: CGSize(width: 951, height: 669), pixels: CGSize(width: 2670, height: 1878))
+    let outer = ResolutionChoices.Screen(points: CGSize(width: 678, height: 466), pixels: CGSize(width: 2034, height: 1398))
+    // Launched folded: the outer screen is the only shape seen so far.
+    ResolutionChoices.update(outer)
+    expect(LibraryEntry(title: "One", relativePath: "a.exe", bits: 64).resolution == "1152x792" && !ResolutionChoices.severalScreens,
+           "duo: one screen shape seen: a new entry stores the concrete default, as before")
+    // Unfolded: a second shape.
+    ResolutionChoices.update(inner)
+    var duo = LibraryEntry(title: "Duo", relativePath: "Games/duo.exe", bits: 64)
+    expect(ResolutionChoices.severalScreens && duo.resolution == ResolutionChoices.screenToken,
+           "duo: a second shape seen: a new entry stores the screen token")
+    duo.configureLaunch()
+    expect(env("MADEIRA_SCREEN_W") == "1152" && env("MADEIRA_SCREEN_H") == "808" && published == (1152, 808) && (try? duo.validate()) != nil,
+           "duo: started on the inner screen it gets the inner screen's default (1152x808)")
+    ResolutionChoices.update(outer)
+    duo.configureLaunch()
+    expect(env("MADEIRA_SCREEN_W") == "1152" && env("MADEIRA_SCREEN_H") == "792",
+           "duo: the same entry started on the outer screen gets the outer default (1152x792)")
+    duo.resolution = ResolutionChoices.screen720Token; duo.configureLaunch()
+    expect(env("MADEIRA_SCREEN_W") == "1152" && env("MADEIRA_SCREEN_H") == "792", "duo: the 720-line token on the outer screen, which has no 720-line size: its default")
+    ResolutionChoices.update(inner); duo.configureLaunch()
+    expect(env("MADEIRA_SCREEN_W") == "1152" && env("MADEIRA_SCREEN_H") == "808", "duo: and on the inner screen, whose default has 720 lines: 1152x808")
+    var desk = LibraryEntry(title: "Desktop", relativePath: "", bits: 64); desk.desktop = true
+    expect(desk.launchArguments.hasPrefix("/desktop=shell,1152x808 "), "duo: the Desktop entry's desktop follows the screen too")
+    duo.resolution = "1280x720"; duo.configureLaunch()
+    expect(env("MADEIRA_SCREEN_W") == "1280" && env("MADEIRA_SCREEN_H") == "720", "duo: a size picked on purpose stays fixed")
+    ResolutionChoices.update(pad)
+    UserDefaults.standard.removePersistentDomain(forName: suite)
+    ResolutionChoices.store = .standard
+}
+game.configureLaunch()
 
 // A Steam game: Madeira Dock sets what starts, so its profile leaves MADEIRA_EXE alone...
 var steamGame = LibraryEntry(title: "Steam game", relativePath: "Program Files (x86)/Steam/steamapps/common/Some Game", bits: 0)
@@ -255,6 +342,12 @@ game.config = "fence-chain = 6"; game.applyEnvironment()
 expect(MadeiraConfig.game == "fence-chain = 6", "the game's own config is applied at launch")
 game.config = nil; game.applyEnvironment()
 expect(MadeiraConfig.game == nil, "a game without its own config clears the previous one")
+game.screenEffects = "crisp"
+expect(game.gameConfigText == "screen-fx = crisp", "screen effects are the game's screen-fx line")
+game.screenEffects = nil
+game.videoFrames = 3
+expect(game.gameConfigText == "video-frames = 3", "Smooth motion is the game's video-frames line")
+game.videoFrames = nil
 game.metalFXUpscale = 1.5; game.config = "metalfx-upscale = 2"; game.applyEnvironment()
 expect(MadeiraConfig.game == "metalfx-upscale = 1.5\nmetalfx-upscale = 2", "MetalFX upscaling comes first, so the game's own line wins")
 game.metalFXUpscale = nil; game.config = nil
@@ -314,6 +407,15 @@ expect(env("MADEIRA_EXE") == "explorer.exe" && env("MADEIRA_DESKTOP") == "1"
        "desktop mode: explorer with the quoted exe and its arguments (\(env("MADEIRA_ARGS") ?? "nil"))")
 inDesk.workingDirectory = "C:\\Games\\Some Game"; inDesk.configureLaunch()
 expect(env("MADEIRA_WORKDIR") == "C:\\Games\\Some Game", "a chosen working folder is exported")
+// (plutonium-start) Plutonium's bootstrapper starts in the folder above bin, as its launcher starts it; a chosen folder still wins.
+var pluto = LibraryEntry(title: "Plutonium", relativePath: "users/me/Plutonium/bin/plutonium-bootstrapper-win32.exe", bits: 32)
+pluto.configureLaunch()
+expect(env("MADEIRA_WORKDIR") == "C:\\users\\me\\Plutonium", "Plutonium's bootstrapper: the Plutonium folder (\(env("MADEIRA_WORKDIR") ?? "nil"))")
+pluto.workingDirectory = "C:\\Other"; pluto.configureLaunch()
+expect(env("MADEIRA_WORKDIR") == "C:\\Other", "Plutonium's bootstrapper: a chosen working folder wins")
+var plutoLauncher = LibraryEntry(title: "Plutonium", relativePath: "users/me/Plutonium/bin/plutonium-launcher-win32.exe", bits: 32)
+plutoLauncher.configureLaunch()
+expect(env("MADEIRA_WORKDIR") == nil, "Plutonium's launcher: its own folder, as before")
 var bat = LibraryEntry(title: "Run", relativePath: "Games/Tool/run game.bat", bits: 0)
 bat.resolution = "1280x720"; bat.arguments = "fast"
 expect(bat.isBatch && LibraryEntry(title: "C", relativePath: "a/b.CMD", bits: 0).isBatch && !game.isBatch, ".bat and .cmd are batch files")
@@ -329,6 +431,23 @@ expect(script.hasPrefix("@echo off\r\n") && script.contains("start \"\" \"C:\\wi
        && script.hasSuffix("start \"\" \"C:\\Games\\Some Game\\bin\\game.exe\" -windowed\r\n"), "services batch: services, cd, start the game")
 expect(svc.launchArguments == "/desktop=shell,1280x720 cmd /c \"C:\\madeira-games\\\(svc.id.uuidString).bat\"",
        "services: the desktop runs the batch, which carries the arguments")
+var roblox = LibraryEntry(title: "Studio", relativePath: "External/RobloxStudioInstaller.exe", bits: 64)
+expect(roblox.runsInDesktop && roblox.launchMode == nil && roblox.directLaunchMode == "direct" && !game.desktopByItself
+       && game.directLaunchMode == nil, "roblox-studio-desktop: the Wine desktop by itself, other games as before")
+roblox.launchMode = roblox.directLaunchMode
+expect(!roblox.runsInDesktop, "roblox-studio-desktop: Directly is kept when the player chose it")
+do {   // studio-by-hand
+    let drive = FileManager.default.temporaryDirectory.appendingPathComponent("studio-by-hand-\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: drive.appendingPathComponent("users/mobile/Downloads"), withIntermediateDirectories: true)
+    expect(!LibraryEntry.robloxStudioOnDrive(drive), "studio-by-hand: nothing of Roblox on the drive")
+    let installer = drive.appendingPathComponent("users/mobile/Downloads/RobloxStudioInstaller (1).exe")
+    try! Data().write(to: installer)
+    expect(LibraryEntry.robloxStudioOnDrive(drive), "studio-by-hand: the installer in Downloads")
+    try! FileManager.default.removeItem(at: installer)
+    try! FileManager.default.createDirectory(at: drive.appendingPathComponent("Program Files/Roblox/Versions"), withIntermediateDirectories: true)
+    expect(LibraryEntry.robloxStudioOnDrive(drive), "studio-by-hand: Studio installed")
+    try? FileManager.default.removeItem(at: drive)
+}
 var svcBat = bat; svcBat.startServices = true; svcBat.launchMode = nil
 expect(svcBat.servicesScript?.hasSuffix("call \"C:\\Games\\Tool\\run game.bat\" fast\r\n") == true
        && svcBat.launchArguments == "/c \"C:\\madeira-games\\\(svcBat.id.uuidString).bat\"", "services + .bat: CALLed from the batch")
@@ -500,9 +619,10 @@ c_src = r'''
 #include <strings.h>
 '''
 start = bridge.index('static uint64_t g_launch_exit')
-end = bridge.index('static char *g_prefix_path')
 c_src += 'void wine_launched_process_did_exit(int status);\nvoid wine_exit_status_reset(void);\nint wine_crash_exit_status(uint32_t *status);\n'
-c_src += bridge[start:end]
+c_src += '#include <unistd.h>\n'
+c_src += bridge[start:bridge.index('/* roblox-browser-signin: Roblox')]
+c_src += bridge[bridge.index('int wine_steam_run_request('):bridge.index('static char *g_prefix_path = NULL;')]
 c_src += r'''
 static int failed;
 static void expect(int cond, const char *what) { printf("%s: %s\n", cond ? "PASS" : "FAIL", what); if (!cond) failed++; }
@@ -526,7 +646,12 @@ int main(void) {
 with tempfile.TemporaryDirectory() as tmp:
     sp = Path(tmp) / 'frontend.swift'
     sp.write_text(swift)
-    r = subprocess.run(['swift', str(sp)], capture_output=True, text=True)
+    # Compile, then run: the `swift file.swift` immediate mode cannot link the
+    # harness on Windows hosts.
+    sexe = Path(tmp) / 'frontend'
+    r = subprocess.run([os.environ.get('SWIFTC', 'swiftc'), str(sp), '-o', str(sexe)], capture_output=True, text=True)
+    if not r.returncode:
+        r = subprocess.run([str(sexe)], capture_output=True, text=True)
     sys.stdout.write(r.stdout)
     if r.returncode:
         sys.stdout.write(r.stderr[-4000:])
@@ -534,7 +659,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cp = Path(tmp) / 'exit.c'
     cp.write_text(c_src)
     exe = Path(tmp) / 'exit'
-    r = subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-D_DEFAULT_SOURCE', '-o', str(exe), str(cp)],
+    r = subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-Wno-unused-function', '-Wno-unused-variable', '-D_DEFAULT_SOURCE', '-o', str(exe), str(cp)],
                        capture_output=True, text=True)
     if r.returncode:
         sys.stdout.write(r.stderr[-4000:])
@@ -551,7 +676,7 @@ check('wine_launched_process_did_exit( status );' in initial and wrapper.count('
       'ntdll reports only the initial (app-launched) process exit, from the no-slot branch')
 check('__attribute__((weak))' in initial and 'ImagePathName' not in wrapper and 'wine_process_did_' not in server,
       'the hook is weak and gets no image name')
-check('madeira_exit_is_helper' not in bridge and '.exe"' not in bridge[bridge.index('static uint64_t g_launch_exit'):bridge.index('static char *g_prefix_path')],
+check('madeira_exit_is_helper' not in bridge and '.exe"' not in bridge[bridge.index('static uint64_t g_launch_exit'):bridge.index('static int g_handed_to_steam')],
       'no program-name list in the exit report')
 check('MadeiraConfig.flag("MADEIRA_PROMOTE", fallback: false)' in fps,
       'holding the display at its maximum rate is opt-in (MADEIRA_PROMOTE)')
@@ -560,7 +685,12 @@ check('__attribute__((weak)) void madeira_set_display_max_fps' in shim and 'ProM
 check('__attribute__((weak)) int madeira_dxmt_has_40_cap(void) {\n    return 0;' in shim
       and 'madeira_dxmt_has_40_cap() != 0 && panelMaxFPS >= 120' in fps
       and 'ProMotionIntent.has40Cap || mode == 4' in lib, 'the 40 FPS cap is offered only with DXMT support and a 120 Hz panel')
-check('LibraryView(play: launchLibraryEntry' in content, 'ContentView shows the library when it is the chosen interface')
+check('didReceiveMemoryWarningNotification' in fps and 'private var memoryPill' in fps
+      and fps.count('memoryPill\n                    thermalPill') == 2,
+      'the overlay warns that iOS may end Madeira: a LOW MEM pill from 384 MB of headroom or after an iOS memory warning')
+# (memory-plus-notice) Play goes through playFromLibrary, which starts the game or holds it for the notice.
+check('LibraryView(play: { playFromLibrary($0) }' in content
+      and 'memoryPlusHeld = entry } else { launchLibraryEntry(entry) }' in content, 'ContentView shows the library when it is the chosen interface')
 check('runWineFullSequence(profile: entry)' in content and 'profile.applyEnvironment()' in content,
       'library launches use the shared launch path with the profile applied')
 check('Button("Use New Interface")' in content, 'the developer interface can switch back to the library')
@@ -605,10 +735,11 @@ check('Picker("Aspect & scaling"' in detail and 'entry.display = $0' in detail, 
 # entry leaves out names or starts one particular program: its title and cover, how it
 # starts, its launch arguments, a Home Screen link, its executable. A block gated off
 # for the Desktop must be one of those and hold no other control.
-form_body = detail[:detail.index('.navigationTitle("Game details")')]
+# The details pages are separate views now: the Library details page and the Display and Launch pages hold what the Desktop leaves out.
+form_body = '\n'.join(block(detail, h) for h in ('private var displayPage: some View', 'private var launchPage: some View', 'private var libraryPage: some View'))
 desktop_out = ('Section("Library details")', 'Picker("Start"', 'TextField("Launch arguments"',
                'Text("Home Screen")', 'Section("Executable")')
-desktop_controls = {'Picker("Start"', 'Toggle("Start Windows services first"'}
+desktop_controls = {'Picker("Start"', 'Toggle("Start Windows services first"', 'Toggle("Also delete'}   # the last: Uninstall's two switches, inside the Executable block
 hidden = []
 for gate in re.finditer(r'\bif\b[^{\n]*(?:entry\.desktop != true|entry\.usesLaunchOptions)[^{\n]*\{', form_body):
     depth, end = 1, gate.end()
@@ -648,7 +779,8 @@ check('programExtensions: Set<String> = ["exe", "bat", "cmd"]' in model
       'the executable picker and the launch check accept .bat and .cmd')
 check('GameSurfaceLayout.rect(' in content and 'GameSurfaceLayout.map(' in content and 'effectiveDisplayMode()' in content
       and '* 1024 / r.width' not in content, 'the game view lays out and maps touches through GameSurfaceLayout')
-check('if touchPointerMode { touchModeBegan(touches); return }' in content, 'the game view handles the Touch pointer mode')
+check('if touchPointerMode { HardwareInput.shared.setTouchCursor(false); touchModeBegan(touches); return }' in content,
+      'the game view handles the Touch pointer mode')
 check('TouchControlsModel.diameter(control)' in content and 'library.opacity' in content,
       "touch controls follow the session's size and opacity")
 # The Opacity slider: on iOS 26 a button's own .opacity inside the GlassEffectContainer
@@ -660,27 +792,18 @@ check('let opacity = session && !m.editing ? library.opacity : 1' in overlay and
 # Button style: Glass or Solid (TouchControlStyle), in the in-game menu and Settings › Appearance.
 button = block(content, 'struct TouchControlButton: View')
 check('@AppStorage(TouchControlStyle.key) private var style = "glass"' in button
-      and button.count('solid: solid') == 7 and 'if g.solid {' in content
+      and button.count('solid: solid') == 8 and 'if g.solid {' in content
       and 'Picker("Button style", selection: $controlStyle)' in lib
       and 'Picker("Touch control buttons", selection: $controlStyle)' in (root / 'app/Madeira/SettingsPages.swift').read_text(),
       'Button style: every control face takes Solid; chosen in the in-game menu and Settings › Appearance')
 
 # Owner requests: the starting screen's glyph row, Settings credits last, no drive_c note.
-launch = block(hud, 'private func launchColumnView(')
-wide = block(hud, 'private func launchWideView(')
-glyph = block(hud, 'private func launchGlyph(')
-row = block(launch, 'HStack(spacing: 14)')
-check('launchGlyph(showLogs ? L("Hide live log") : L("Show live log"), "text.alignleft", on: showLogs)' in row
-      and 'launchGlyph(showLogs ? L("Hide live log") : L("Show live log"), "text.alignleft", on: showLogs)' in wide
-      and 'Button(showLogs ?' not in launch and 'Button(showLogs ?' not in wide,
-      'starting screen: the live-log control is a glyph in one row')
-check('Image(systemName: symbol)' in glyph and '.accessibilityLabel(label)' in glyph and 'Text(' not in glyph
-      and 'Circle()' in glyph, 'starting screen: glyph buttons show no text and keep their words as VoiceOver labels')
-settings = block(lib, 'private var settings: some View')
-form = block(settings, 'Form {')
+check(lib.count('NewLookSheetButton(id: "ln-log", title: model.launchLogs ? L("Hide Live Log") : L("Show Live Log"),') == 2
+      and lib.count('symbol: "text.alignleft") { model.toggleLaunchLogs() }') == 2,
+      'starting screen: the live-log control is a sheet button (NewLookSheetButton) in the start card and in the failure card')
 credits = block(settings_pages, 'struct SettingsCreditsSection: View')
-check(re.search(r'SettingsCreditsSection\(\)\s*}\s*}$', form) is not None
-      and form.count('SettingsCreditsSection()') == 1 and 'header: { Text("Credits") }' in credits,
+check(re.search(r'case \.credits:\n[^\n]*\n\s*SettingsCreditsSection\(\)\s*}\s*}', settings_pages) is not None
+      and settings_pages.count('SettingsCreditsSection()') == 1 and 'header: { Text("Credits") }' in credits,
       'Settings: Credits is the last section')
 for who in ('name: "Will Faust", handle: "willfaust"', 'name: "Nick", handle: "125hz"',
             'name: "Jfishin", handle: "Jfishin"', 'name: "Jesse", handle: "JesseLovelace"',
@@ -690,9 +813,16 @@ for who in ('name: "Will Faust", handle: "willfaust"', 'name: "Nick", handle: "1
             'name: "meshoklv", handle: "meshoklv"',
             'name: "TheHadesc", handle: "TheHadesc"'):
     check('MadeiraCredit(' + who in credits, 'Settings credits: ' + who)
+# (credits-page-2) The first five, in this order; BCD has no link because its GitHub account is gone.
+top = [('Will Faust', 'willfaust'), ('Nick', '125hz'), ('camhawk', 'camhoc'), ('BCD', ''), ('BOR1NG', 'aaf2tbz')]
+full_credits = (root / 'CREDITS.md').read_text()
+check(re.findall(r'MadeiraCredit\(name: "([^"]+)",(?: handle: "([^"]+)",)? role: "', credits)[:5] == top,
+      'Settings credits: Will Faust, Nick, camhawk, BCD, BOR1NG come first')
+check(re.findall(r'^- \*\*([^*]+)\*\*(?: \(\[@([^]]+)\])?', full_credits, re.M)[:5] == top,
+      'CREDITS.md: the same first five')
 check('https://github.com/\\(handle)' in block(lib, 'struct MadeiraCredit: View'),
       'a credit links the GitHub account')
-check('complete application folders' not in lib and 'Section("Library")' not in settings,
+check('complete application folders' not in lib and 'Section("Library")' not in settings_pages,
       'Settings: the drive_c note is removed')
 
 print('check-frontend:', 'FAIL' if failures else 'PASS')

@@ -11,15 +11,18 @@ European code page and none of those fonts exist, so:
 
 ## Turning it on
 
-**Game details › Compatibility › Japanese locale**, for each game that needs it.
+**Game details › Compatibility › Windows language › 日本語**, for each game that needs it.
+(A game that had the older **Japanese locale** switch on stays Japanese.)
 It applies the next time the game starts.
 
 The same switch can be written by hand, for one game in **Game details › This
 game's config** or for every game in `Documents/madeira.cfg`:
 
 ```text
-env.MADEIRA_JAPANESE = 1
+env.MADEIRA_GAME_LOCALE = ja
 ```
+
+`env.MADEIRA_JAPANESE = 1`, the older line, still works.
 
 ## What it does
 
@@ -32,9 +35,9 @@ env.MADEIRA_JAPANESE = 1
 
 The font and the font names stay in the prefix once written. Other games only
 see them when they ask for one of those Japanese font names or draw Japanese
-text. The locale and code page are set only for games that have the switch on.
+text. The locale and code page are set only for games set to Japanese.
 
-The log shows `[japanese]` lines for each step.
+The log shows `[game-locale]` lines for each step.
 
 ## Known limits
 

@@ -63,14 +63,15 @@ require(("jit_check_debugged()" in ready or "SigningStatus.current.debugged" in 
 resolved = function(setup, "var resolvedMethod: JITMethod")
 require("StikJITHelper.isAvailable ? .stikDebug : .builtIn" in resolved,
         "Automatic prefers installed StikDebug, then Built-in StikJIT")
-coordinator_enable = function(setup, "func enable(completion:")
+coordinator_enable = function(setup, "func enable(completion:") + function(setup, "private func enableThroughLoopback(")   # (builtin-vpn)
 coordinator_route = function(setup, "private func enableResolved(")
 require("ensureLoopback" in coordinator_enable and "self?.enableResolved" in coordinator_enable
         and "switch resolvedMethod" in coordinator_route
         and "enableBuiltIn(completion: completion)" in coordinator_route
         and setup.count("StikJITHelper.enableJIT") == 1,
         "the coordinator routes each selected JIT method once, after the loopback check")
-require("JITSetupView()" in content and "JITSettingsSection()" in library,
+# One UI (Nov 10): the long Settings page is gone; JIT has its own Settings page.
+require("JITSetupView()" in content and "case .jit: JITSettingsSection()" in (app / "SettingsPages.swift").read_text(encoding="utf-8"),
         "JIT setup is reachable from the main flow and Settings")
 require('dictionary["public_key"]' in setup
         and 'dictionary["private_key"]' in setup
@@ -102,8 +103,14 @@ require("targetPID: targetPID" in helper_enable
         and "script: .customBase64(scriptBase64)" in helper_enable
         and "forceScript: true" in helper_enable,
         "the helper attaches to Madeira and forces its custom script")
-require('getenv("LC_HOME_PATH")' in host,
-        "built-in JIT is disabled under LiveContainer")
+# livecontainer-jit: refused there unless LiveContainer really hands over the helper; a normal
+# installation (no LC_HOME_PATH) never reaches the lookup.
+require('static let inside = getenv("LC_HOME_PATH") != nil' in host
+        and "if MadeiraLCHelper.inside, MadeiraLCHelper.state != .ready {" in host
+        and "guard inside else { return .off }" in host,
+        "built-in JIT under LiveContainer needs its Helper Process Support")
+require("MadeiraLCHelper.inside && MadeiraLCHelper.enabled { return true }" in stik,
+        "StikDebug is offered under LiveContainer, where canOpenURL cannot see it")
 
 # Packaging: both targets share Codable messages; only the helper links the
 # device-only StikJIT framework; the script and helper are embedded in the app.
@@ -160,8 +167,9 @@ require("if let jitProblem { jitConnectionActions(jitProblem, retry: enableJIT) 
 # The error alert hangs off LibraryView's tab view, so it presents from Settings too
 # (an alert inside the Library page waited until that tab came back).
 body = library_source[library_source.index('struct LibraryView: View {'):]
-body = body[body.index('    var body: some View {'):body.index('    @ToolbarContentBuilder private var libraryToolbar')]
-require('.alert(jitProblem == nil ? L("Library") : L("Couldn\'t Enable JIT")' in body,
+body = body[body.index('    var body: some View {'):body.index('    static var runtimeSettingsShown: Bool')]
+# get-help-screens-tidy: the non-JIT title is PlainWords.alertTitle (the game or "Madeira"; "Library" when that is off)
+require('.alert(jitProblem == nil ? PlainWords.alertTitle(for: model.error) : L("Couldn\'t Enable JIT")' in body,
         "the library's error alert is on the tab view, shown on the Settings tab as well")
 require('URL(string: "localdevvpn://enable?scheme=madeira")' in setup
         and "localdevvpn" in app_plist["LSApplicationQueriesSchemes"]
@@ -181,18 +189,19 @@ require("launchAfterJIT = nil" in ended
         and "guard started, StikJITHelper.ready, library.current == nil, wine_process_is_running() == 0 else {" in ended
         and ended.index("launchAfterJIT = nil") < ended.index("library.startingJIT = nil") < ended.index("launch()"),
         "the waiting game starts once, only when JIT came on and nothing else started")
-require('if model.startingJIT == entry.id {' in library and 'Text("Starting JIT")' in library and 'ProgressView()' in library
-        and "if selected?.id == entry.id, model.startingJIT != entry.id { selected = nil }" in library
+# One UI (Nov 10): the game's page is pushed inside its tab and stays there (the old cover's
+# 15 s close is gone with the cover), so only JIT setup puts it away.
+require('let playing = model.startingJIT == entry.id' in library and 'Text("Starting JIT")' in library and 'ProgressView()' in library
         and ".onChange(of: jit.showSetup) { _, show in if show { selected = nil } }" in library,
-        "the Play button reads Starting JIT with a spinner meanwhile; the details page stays up for it, "
+        "the Play button reads Starting JIT with a spinner meanwhile; the game's page stays up for it, "
         "and closes for JIT setup")
 enable_jit = function(content, "private func enableJIT()")
 require(enable_jit.count("launchAfterJITEnded(started: false)") == 2 and enable_jit.count("launchAfterJITEnded(started: true)") == 1,
         "every way Enable JIT ends settles the waiting game")
 play = function(content, "private func launchLibraryEntry(")
-require("guard jitReadyForLaunch(inLibrary: true, entry: entry.id, then: { startLibraryEntry(entry) }) else { return }" in play
-        and play.index("cloudClear(") < play.index("jitReadyForLaunch(")
-        and "then: { startDock(game, compactPool: compactPool, profile: profile) }) else { return }" in content,
+require("guard jitReadyForLaunch(inLibrary: true, entry: entry.id, then: { startLibraryEntry(asStored(entry)) }) else { return }" in play
+        and play.index("cloudClear(") < play.index("jitReadyForLaunch(inLibrary: true, entry: entry.id, then: { startLibraryEntry(asStored(entry)) })")
+        and "then: { startDock(game, compactPool: compactPool, profile: asStoredForDock(profile)) }) else { return }" in content,
         "Play and Dock starts continue after JIT without repeating the checks already passed")
 
 print("check-jit-method: PASS")

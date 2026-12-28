@@ -22,13 +22,15 @@ s = p.read_text()
 old = "  return __metal_atomic_fetch_add_explicit(out_count, 1, int(memory_order_relaxed), __METAL_MEMORY_SCOPE_THREADGROUP__);\n"
 five = old.replace("__);", "__, __METAL_MEMORY_FLAGS_NONE__);")
 earlier = "#ifdef __METAL_MEMORY_FLAGS_NONE__\n" + five + "#else\n" + old + "#endif\n"
+public_call = "return atomic_fetch_add_explicit(reinterpret_cast<threadgroup atomic_int *>(out_count), 1, memory_order_relaxed);"
 if "MADEIRA_METAL_ATOMIC_FLAGS" not in s:
     if earlier in s:      # a checkout patched by the earlier version of this script
         s = s.replace(earlier, old, 1)
-    if old not in s:
+    if old in s:
+        new = "#if MADEIRA_METAL_ATOMIC_FLAGS\n" + five + "#else\n" + old + "#endif\n"
+        p.write_text(s.replace(old, new, 1))
+    elif public_call not in s:
         raise SystemExit(f"expected atomic call not found in {p}")
-    new = "#if MADEIRA_METAL_ATOMIC_FLAGS\n" + five + "#else\n" + old + "#endif\n"
-    p.write_text(s.replace(old, new, 1))
 PY
 
 for name in "${SHADERS[@]}"; do

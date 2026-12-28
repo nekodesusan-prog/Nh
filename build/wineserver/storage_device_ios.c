@@ -48,35 +48,41 @@ static enum server_fd_type storage_file_type( struct fd *fd );
 static void storage_volume_info( struct fd *fd, struct async *async, unsigned int info_class );
 static void storage_ioctl( struct fd *fd, ioctl_code_t code, struct async *async );
 
+/* Wine 11.22: designated initializers; an op left out takes the server default. */
 static const struct object_ops storage_device_ops =
 {
-    sizeof(struct storage_device), &device_type, storage_device_dump,
-    no_add_queue, NULL, NULL, no_satisfied, no_signal, no_get_fd,
-    default_get_sync, default_map_access, default_get_sd, default_set_sd,
-    default_get_full_name, no_lookup_name, directory_link_name,
-    default_unlink_name, storage_device_open, no_kernel_obj_list,
-    no_close_handle, no_destroy
+    .size          = sizeof(struct storage_device),
+    .type          = &device_type,
+    .dump          = storage_device_dump,
+    .get_full_name = default_get_full_name,
+    .open_file     = storage_device_open,
 };
 static const struct object_ops storage_file_ops =
 {
-    sizeof(struct storage_file), &file_type, storage_file_dump,
-    NULL, NULL, NULL, NULL, no_signal, storage_file_get_fd,
-    default_fd_get_sync, default_map_access, default_get_sd, default_set_sd,
-    storage_file_name, no_lookup_name, no_link_name, NULL, no_open_file,
-    no_kernel_obj_list, async_close_obj_handle, storage_file_destroy
+    .size          = sizeof(struct storage_file),
+    .type          = &file_type,
+    .dump          = storage_file_dump,
+    .get_fd        = storage_file_get_fd,
+    .get_sync      = default_fd_get_sync,
+    .get_full_name = storage_file_name,
+    .close_handle  = async_close_obj_handle,
+    .destroy       = storage_file_destroy,
 };
 static const struct fd_ops storage_fd_ops =
 {
-    default_fd_get_poll_events, default_poll_event, storage_file_type,
-    no_fd_read, no_fd_write, no_fd_flush, default_fd_get_file_info,
-    storage_volume_info, storage_ioctl, default_fd_cancel_async,
-    default_fd_queue_async, default_fd_reselect_async
+    .get_fd_type     = storage_file_type,
+    .get_file_info   = default_fd_get_file_info,
+    .get_volume_info = storage_volume_info,
+    .ioctl           = storage_ioctl,
+    .queue_async     = default_fd_queue_async,
+    .reselect_async  = default_fd_reselect_async,
 };
 
 static void storage_device_dump( struct object *obj, int verbose )
 {
     struct storage_device *device = (struct storage_device *)obj;
-    fprintf( stderr, "Virtual prefix disk, %llu bytes\n", (unsigned long long)device->disk.bytes );
+    fprintf( stderr, "Virtual prefix %s, %llu bytes\n", device->disk.volume ? "volume" : "disk",
+             (unsigned long long)device->disk.bytes );
 }
 static void storage_file_dump( struct object *obj, int verbose )
 {
@@ -89,7 +95,7 @@ static struct fd *storage_file_get_fd( struct object *obj )
 static WCHAR *storage_file_name( struct object *obj, data_size_t max, data_size_t *len )
 {
     struct storage_file *file = (struct storage_file *)obj;
-    return file->device->obj.ops->get_full_name( &file->device->obj, max, len );
+    return default_get_full_name( &file->device->obj, max, len );
 }
 static enum server_fd_type storage_file_type( struct fd *fd )
 {
@@ -111,8 +117,8 @@ static struct object *storage_device_open( struct object *obj, unsigned int acce
      * ntdll then uses server_ioctl_file, like Wine's normal driver devices. */
     allow_fd_caching( file->fd );
     if (device->opens++ < 32)
-        fprintf( stderr, "[storage-device] v1 open #%u pid=%04x access=%#x options=%#x\n",
-                 device->opens, current ? current->process->id : 0, access, options );
+        fprintf( stderr, "[storage-device] v1 %sopen #%u pid=%04x access=%#x options=%#x\n",
+                 device->disk.volume ? "C: " : "", device->opens, current ? current->process->id : 0, access, options );
     return &file->obj;
 }
 static void storage_file_destroy( struct object *obj )
@@ -139,8 +145,8 @@ static void storage_ioctl( struct fd *fd, ioctl_code_t code, struct async *async
     status = madeira_disk_ioctl( &device->disk, code, get_req_data(), get_req_data_size(),
                                  out, out_size, &written );
     if (device->ioctls++ < 64)
-        fprintf( stderr, "[storage-device] v1 ioctl #%u pid=%04x code=%#x input=%u output=%u "
-                 "status=%#x bytes=%zu\n", device->ioctls, current ? current->process->id : 0,
+        fprintf( stderr, "[storage-device] v1 %sioctl #%u pid=%04x code=%#x input=%u output=%u "
+                 "status=%#x bytes=%zu\n", device->disk.volume ? "C: " : "", device->ioctls, current ? current->process->id : 0,
                  code, get_req_data_size(), get_reply_max_size(), status, written );
     if (status) set_error( status );
     else if (written) set_reply_data( out, written );
@@ -154,8 +160,46 @@ static void storage_name( const char *ascii, WCHAR *buffer, struct unicode_str *
     name->len = i * sizeof(WCHAR);
 }
 
+/* volume-c-device: server_ios.c (ios_create_drive_symlinks) publishes \??\C: as a link to
+ * \Device\HarddiskVolume3, as mountmgr does, but nothing created that device: opening \\.\C:
+ * ended in STATUS_OBJECT_PATH_NOT_FOUND. Overwatch opens it on its main thread 65-104 ms before
+ * it starts its watcher (0.2.201-0.2.205 logs, "L"\??\C:"" status=c000003a). Metadata only,
+ * like PhysicalDrive0: no read, no write. File paths (C:\...) never come here.
+ * env.MADEIRA_VOLUME_C_DEVICE = 1 turns it on; unset or 0: as before. */
+static int storage_volume_enabled(void)
+{
+    char optb[16];
+    const char *opt = madeira_cfg_get( "env.MADEIRA_VOLUME_C_DEVICE", optb, sizeof(optb) ) ? optb
+                      : getenv( "MADEIRA_VOLUME_C_DEVICE" );
+    return opt && !strcmp( opt, "1" );
+}
+static void storage_volume_init( uint64_t bytes )
+{
+    struct storage_device *device;
+    struct unicode_str name;
+    WCHAR nameW[48];
+
+    storage_name( "\\Device\\HarddiskVolume3", nameW, &name );   /* 'c' - 'a' + 1, as in server_ios.c */
+    {
+        struct object_params params = { .ops = &storage_device_ops, .name = name,
+                                        .attr = OBJ_PERMANENT | OBJ_CASE_INSENSITIVE };
+        device = create_named_object( &params );
+    }
+    if (!device)
+    {
+        fprintf( stderr, "[storage-device] volume-c-device-1 cannot create HarddiskVolume3: %#x\n", get_error() );
+        return;
+    }
+    device->disk.bytes = bytes;
+    device->disk.volume = device->disk.flash = 1;
+    device->opens = device->ioctls = 0;
+    fprintf( stderr, "[storage-device] volume-c-device-1 C: volume ready, metadata only\n" );
+    release_object( device );
+}
+
 void madeira_storage_device_init( void )
 {
+    const int volume = storage_volume_enabled();
     struct storage_device *device;
     struct unicode_str name;
     struct object *link;
@@ -172,19 +216,26 @@ void madeira_storage_device_init( void )
         return;
     }
     storage_name( "\\Device\\Harddisk0", nameW, &name );
-    if (!(device = create_named_object( NULL, &storage_device_ops, &name,
-                                        OBJ_PERMANENT | OBJ_CASE_INSENSITIVE, NULL )))
+    {
+        struct object_params params = { .ops = &storage_device_ops, .name = name,
+                                        .attr = OBJ_PERMANENT | OBJ_CASE_INSENSITIVE };
+        device = create_named_object( &params );
+    }
+    if (!device)
     {
         fprintf( stderr, "[storage-device] v1 cannot create Harddisk0: %#x\n", get_error() );
         return;
     }
     device->disk.bytes = bytes;
+    device->disk.volume = 0;
+    device->disk.flash = volume;
     device->opens = device->ioctls = 0;
     storage_name( "\\??\\PhysicalDrive0", nameW, &name );
-    link = create_obj_symlink( NULL, &name, OBJ_PERMANENT | OBJ_CASE_INSENSITIVE, &device->obj, NULL );
+    link = create_obj_symlink( NULL, name, OBJ_PERMANENT | OBJ_CASE_INSENSITIVE, &device->obj, NULL );
     if (link) release_object( link );
     else fprintf( stderr, "[storage-device] v1 cannot link PhysicalDrive0: %#x\n", get_error() );
     fprintf( stderr, "[storage-device] v1 prefix disk bytes=%llu bus=virtual serial=unavailable "
              "metadata-only PhysicalDrive0=%s\n", (unsigned long long)bytes, link ? "ready" : "failed" );
     release_object( device );
+    if (volume) storage_volume_init( bytes );
 }

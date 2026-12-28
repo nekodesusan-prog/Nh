@@ -26,10 +26,14 @@ struct SteamAppInfo {
     /// the fixed legacy URL is missing for them. `parentID` names a demo's full game.
     var libraryCapsule: String?
     var libraryHero: String?
+    /// The game's name as a picture (`library_logo`).
+    var libraryLogo: String?
     var headerImage: String?
     var parentID: UInt32?
     /// The app has a Steam Workshop (`common.workshop_visible`).
     var workshopVisible = false
+    /// The depot that holds the app's Workshop items (`depots.workshopdepot`); nil when it is the app's own number.
+    var workshopDepot: UInt32?
     /// Steam's launch configuration (`config.launch`), in Steam's order.
     /// SteamDirectStart and Madeira Dock select an installed Windows entry;
     /// Dock passes its original key to Valve's client.
@@ -55,6 +59,9 @@ struct SteamAppInfo {
     /// The branch an install takes (SteamBranch, Game details › Steam ›
     /// Version): "public" unless the player picked a beta.
     var branch = SteamAppInfo.publicBranch
+    /// `depots.hasdepotsindlc "1"`: some DLC of this app keep their files in
+    /// their own product info, not in this app's depots (addDepotsInDLC).
+    var hasDepotsInDLC = false
 
     static let publicBranch = "public"
 
@@ -84,6 +91,10 @@ struct SteamAppInfo {
         var recursive: Bool
         /// Lower-cased platform names the entry is limited to; empty = all.
         var platforms: [String]
+        /// `siblings`: extensions Steam also syncs next to each matched file
+        /// (Portal: "tga", Quake 4: "txt;tga"); quick.sav with "tga" brings quick.tga.
+        /// Idea from GameNative 4f7f4c49d (GPL-3, ideas only, code written here).
+        var siblings: [String] = []
     }
 
     /// One `ufs.rootoverrides` entry: on `os`, files the cloud lists under
@@ -149,6 +160,12 @@ struct SteamAppInfo {
         /// `depotfromapp`: the depot belongs to another app, and Valve's client
         /// installs it as that app ("required app N").
         var fromApp: UInt32? = nil
+        /// The DLC app whose own product info lists this depot (the game has
+        /// `depots.hasdepotsindlc`: Cyberpunk 2077's Phantom Liberty). Its key,
+        /// manifest code and content-server authorization are asked for under
+        /// that app; the install record still names it under the game, with
+        /// its `dlcappid`, as Valve's client writes it. Nil for the app's own depots.
+        var ownerApp: UInt32? = nil
 
         /// Check if depot is for the specified OS
         func supports(os: String) -> Bool {
@@ -249,6 +266,19 @@ struct SteamAppInfo {
         return preferred
     }
 
+    /// (steam-licensed-language) The languages whose Windows parts are all in `owned` (the depots of
+    /// the account's licenses): the setting's language first, then English, then by name.
+    func licensedLanguages(_ owned: Set<UInt32>) -> [String] {
+        let parts = depots.filter { d in
+            !d.language.isEmpty && d.dlcAppID == nil && !d.isSharedInstall && !d.lowViolence && d.supports(os: "windows")
+        }
+        let first = [SteamLanguage.download, "english"]
+        func rank(_ code: String) -> Int { first.firstIndex(of: code) ?? first.count }
+        return Dictionary(grouping: parts) { $0.language.lowercased() }
+            .filter { code, parts in SteamLanguage.all.contains { $0.code == code } && owned.isSuperset(of: parts.map(\.depotID)) }
+            .keys.sorted { (rank($0), $0) < (rank($1), $1) }
+    }
+
     /// The `sharedinstall` redistributables (DirectX, VC++ runtimes) another app
     /// owns, usually Steamworks Common Redistributables (228980), that a Windows
     /// install of this app names: matching OS and language, no low-violence
@@ -302,6 +332,30 @@ struct SteamAppInfo {
                    language: String? = nil) -> [DepotInfo] {
         let own = Set(depots.filter { $0.dlcAppID == dlcID }.map(\.depotID))
         return installDepots(os: os, arch: arch, language: language, ownedDLC: own).filter { $0.dlcAppID == dlcID }
+    }
+
+    /// Adds the depots a DLC keeps in its own product info to this app's, as
+    /// Valve's client does for a game with `depots.hasdepotsindlc` (Cyberpunk
+    /// 2077's Phantom Liberty, 2138330): each one names the DLC (`dlcappid`,
+    /// so installDepots takes it only when owned and not turned off) and its
+    /// owner app (`ownerApp`, for the key and manifest requests). A depot this
+    /// app already lists, a shared redistributable and a depot taken from
+    /// another app (`depotfromapp`, usually this game's own) are left out.
+    /// Metadata only: Steam still decides access when the key is asked for.
+    /// Returns how many depots were added.
+    @discardableResult
+    mutating func addDepotsInDLC(_ dlc: SteamAppInfo) -> Int {
+        guard dlc.appID != appID else { return 0 }
+        var known = Set(depots.map(\.depotID))
+        var added = 0
+        for var depot in dlc.depots.sorted(by: { $0.depotID < $1.depotID }).prefix(256)
+        where !depot.isSharedInstall && depot.fromApp == nil && depot.depotID != appID && known.insert(depot.depotID).inserted {
+            if depot.dlcAppID == nil || depot.dlcAppID == appID { depot.dlcAppID = dlc.appID }
+            depot.ownerApp = dlc.appID
+            depots.append(depot)
+            added += 1
+        }
+        return added
     }
 
     /// The DLC this app knows: the ones it lists and the ones its depots name,
@@ -383,6 +437,8 @@ struct SteamAppInfo {
                 let capsule = assets["library_capsule"] as? [String: Any]
                 info.libraryCapsule = asset(capsule?["image2x"]) ?? asset(capsule?["image"])
                 info.libraryHero = asset((assets["library_hero"] as? [String: Any])?["image"])
+                let logo = assets["library_logo"] as? [String: Any]
+                info.libraryLogo = asset(logo?["image"]) ?? asset(logo?["image2x"])
             }
             info.headerImage = asset(common["header_image"])
             if let parent = (common["parent"] as? String).flatMap(UInt32.init), parent != 0, parent != info.appID {
@@ -417,6 +473,8 @@ struct SteamAppInfo {
         // Depots section
         if let depots = appInfo["depots"] as? [String: Any] {
             info.depots = parseDepots(depots, appID: appID)
+            info.hasDepotsInDLC = (depots["hasdepotsindlc"] as? String) == "1"
+            if let depot = (depots["workshopdepot"] as? String).flatMap(UInt32.init), depot != 0, depot != appID { info.workshopDepot = depot }
 
             // Build ID
             if let branches = depots["branches"] as? [String: Any],
@@ -448,7 +506,10 @@ struct SteamAppInfo {
                 info.saveFiles.append(SaveFile(root: text(entry["root"]), path: text(entry["path"]),
                                                pattern: text(entry["pattern"]),
                                                recursive: (entry["recursive"] as? String) == "1",
-                                               platforms: platforms.sorted()))
+                                               platforms: platforms.sorted(),
+                                               // Steam splits this list on spaces, commas and semicolons.
+                                               siblings: text(entry["siblings"]).split(whereSeparator: { " ,;".contains($0) })
+                                                   .map(String.init).prefix(8).map { $0 }))
             }
             for entry in entries(ufs["rootoverrides"]) {
                 info.rootOverrides.append(RootOverride(root: text(entry["root"]), os: text(entry["os"]),
@@ -684,7 +745,23 @@ enum SteamLanguage {
         var choices = UserDefaults.standard.dictionary(forKey: gameChoicesKey) as? [String: String] ?? [:]
         choices[String(appID)] = code
         UserDefaults.standard.set(choices, forKey: gameChoicesKey)
+        noteRefused(appID, nil)
         SteamLog.event("[steam-language] app=\(appID) choice=\(code ?? "setting") download=\(download(for: appID))")
+    }
+
+    /// (steam-licensed-language) The language Steam refused for a game, when its choice was made for
+    /// that reason; a choice by the player clears it.
+    private static let refusedKey = "steam-refused-languages"
+
+    static func refused(_ appID: UInt32) -> String? {
+        (UserDefaults.standard.dictionary(forKey: refusedKey) as? [String: String])?[String(appID)]
+    }
+
+    static func noteRefused(_ appID: UInt32, _ code: String?) {
+        var refused = UserDefaults.standard.dictionary(forKey: refusedKey) as? [String: String] ?? [:]
+        guard refused[String(appID)] != code else { return }
+        refused[String(appID)] = code
+        UserDefaults.standard.set(refused, forKey: refusedKey)
     }
 
     /// The device's preferred language as a Steam API name, English when Steam
@@ -763,16 +840,32 @@ enum SteamBranch {
     private static let codesKey = "steam-beta-codes"
     private static let unlockedKey = "steam-beta-unlocked"
 
-    /// The branch the game's downloads take.
+    /// madeira steam-branch-default (camhawk): the Steam branch a game installs
+    /// on when the player has not picked one, for games whose public build does
+    /// not run here but an older branch does. Only branches Steam lists without
+    /// a password. RimWorld 1.7 (Dec 3 2026) moved to a .NET/Vulkan engine that
+    /// dies at start; its "version-1.6" branch ("Latest 1.6 version") still runs.
+    /// Off line: env.MADEIRA_STEAM_BRANCH_DEFAULT = 0 (default off until tested).
+    static let gameDefaults: [Int: String] = [294100: "version-1.6"]
+
+    static func defaultBranch(_ appID: Int) -> String? {
+        guard MadeiraConfig.flag("MADEIRA_STEAM_BRANCH_DEFAULT", fallback: false) else { return nil }
+        return gameDefaults[appID].flatMap { SteamAppInfo.validBranchName($0) ? $0 : nil }
+    }
+
+    /// The branch the game's downloads take: the player's pick (an explicit
+    /// "public" included), else the game's default above, else public.
     static func chosen(_ appID: Int) -> String {
         let value = (UserDefaults.standard.dictionary(forKey: chosenKey) as? [String: String])?[String(appID)]
-        return value.flatMap { SteamAppInfo.validBranchName($0) ? $0 : nil } ?? SteamAppInfo.publicBranch
+        if let picked = value.flatMap({ SteamAppInfo.validBranchName($0) ? $0 : nil }) { return picked }
+        return defaultBranch(appID) ?? SteamAppInfo.publicBranch
     }
 
     static func choose(_ branch: String, for appID: Int) {
         guard SteamAppInfo.validBranchName(branch) else { return }
         var all = UserDefaults.standard.dictionary(forKey: chosenKey) as? [String: String] ?? [:]
-        all[String(appID)] = branch == SteamAppInfo.publicBranch ? nil : branch
+        // With a game default, "public" is kept as a pick so it wins over the default.
+        all[String(appID)] = branch == SteamAppInfo.publicBranch && defaultBranch(appID) == nil ? nil : branch
         UserDefaults.standard.set(all, forKey: chosenKey)
         SteamLog.event("[steam-branch] app=\(appID) choice=\(branch)")
     }

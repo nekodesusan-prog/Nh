@@ -40,7 +40,7 @@ for path in sources:
     require('thebcd69' not in text and 'BCD Material' not in text, f'{path.name}: no BCD code or credit lines')
 
 api = (app / 'SwiftGOG/GOGAPI.swift').read_text()
-require('kSecAttrAccessibleWhenUnlockedThisDeviceOnly' in api and 'kSecAttrSynchronizable as String: false' in api,
+require('kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly' in api and 'kSecAttrSynchronizable as String: false' in api,
         'tokens: one device-only Keychain item, not synchronised')
 for path in sources:
     for line in path.read_text().splitlines():
@@ -53,17 +53,22 @@ for path in sources:
 
 library = (app / 'Library.swift').read_text()
 require('var gogProductID: String?' in library, 'library entries record their GOG product')
-require(library.count('$0.epicAppName == nil && $0.gogProductID == nil') >= 2,
+# One UI (Nov 10): the store's games are listed on its Stores page (NewLook.swift) and its
+# settings on its Settings page (SettingsPages.swift); Other games is the added() list.
+pages_ui = (app / 'SettingsPages.swift').read_text()
+newlook_ui = (app / 'NewLook.swift').read_text()
+require('&& entry.gogProductID == nil' in newlook_ui[newlook_ui.index('@MainActor static func added() -> [LibraryEntry] {'):],
         'Other games: no GOG game (it is listed in the GOG section)')
-require('case .gogSignIn: GOGSignInView()' in library and 'gogSignIn' in library[library.index('enum SettingsSheet'):],
+require('case .gogSignIn: GOGSignInView()' in pages_ui and 'gogSignIn' in library[library.index('enum SettingsSheet'):],
         'Settings: the GOG sign-in sheet')
 content = (app / 'ContentView.swift').read_text()
 require('case .gogSignIn: GOGSignInView()' in content, 'the developer strip handles the GOG sign-in sheet')
 require('GOGLibrary.shared.sessionChanged(active: true)' in content, 'GOG downloads pause for a game session')
 catalog = (app / 'ConfigCatalog.generated.swift').read_text()
 require('key: "env.MADEIRA_GOG"' in catalog, 'Settings › All settings lists env.MADEIRA_GOG')
-require('case .gog: GOGEntrySection(' in library, 'Game details: the GOG page')
-gog = '\n'.join(path.read_text() for path in sources)
+require(re.search(r'case \.gog:\s+GOGEntrySection\(', library) is not None, 'Game details: the GOG page')
+# GOGCloudSaves.swift is the one exception: it uses the Epic saves' scan, compare and path rules, so both stores decide the same way.
+gog = '\n'.join(path.read_text() for path in sources if path.name != 'GOGCloudSaves.swift')
 require(re.search(r'\bEpic[A-Z]\w*', gog) is None, 'GOG code stands on its own (no Epic store types)')
 
 

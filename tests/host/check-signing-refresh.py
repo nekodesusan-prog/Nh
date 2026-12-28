@@ -142,6 +142,8 @@ exported = set(re.findall(r'#\[unsafe\(no_mangle\)\]\s*pub (?:unsafe )?extern "C
 require('madeira_rppairing_install_profile' in exported and 'madeira_rppairing_install_profile(' in header,
         'the library exports the profile install and the header declares it')
 install = block(rust, 'async fn install_profile(')
+require('open_tunnel(file, address)' in install, 'the profile install opens the shared tunnel')
+install += block(rust, 'async fn open_tunnel(')   # shared with madeira_rppairing_reopen_app
 require('attempt_pair_verify()' in install and 'validate_pairing(&mut file)' in install
         and '.connect(' not in install.replace('TcpStream::connect(', '').replace('adapter.connect(', '')
         and '.pair(' not in install,
@@ -151,9 +153,9 @@ require('connect_tls_psk_tunnel_native' in install and 'MisagentClient::connect_
 require(all(f'"{feature}"' in cargo for feature in ['remote_pairing', 'tunnel_tcp_stack', 'rsd', 'misagent', 'ring']),
         'idevice is built with the tunnel, RSD and misagent')
 call = block(signing, 'nonisolated private static func install(')
-require('LoopbackProbe.address, devicePort' in call and 'static let devicePort: UInt16 = 49152' in signing
+require('LoopbackProbe.address, devicePort' in call and 'let devicePort = await RemotePairingPort.resolve()' in call
         and 'DispatchQueue.global(' in call and 'madeira_rppairing_string_free(message)' in call,
-        'Madeira installs it at LocalDevVPN\'s address, off the main thread')
+        'Madeira installs it at LocalDevVPN\'s address and the Remote Pairing port this device advertises, off the main thread')
 
 # ------------------------------------------------------------------ when it runs
 refresh = block(signing, 'func refresh(automatic: Bool = false)')
@@ -250,11 +252,13 @@ require('SigningRefresh.swift in Sources' in project and project.count('/* Signi
         'the Xcode project compiles SigningRefresh.swift into the app')
 require('AppleSignIn.swift in Sources' in project and project.count('/* AppleSignIn.swift */') == 3,
         'the Xcode project compiles AppleSignIn.swift into the app')
-require('SigningSettingsSection()' in library and '.modifier(SigningRefreshOffer())' in library,
+# One UI (Nov 10): the long Settings page is gone; Signing is its own Settings page, shown by the switch.
+settings_pages = (app / 'SettingsPages.swift').read_text()
+require('case .signing: SigningSettingsSection()' in settings_pages and '.modifier(SigningRefreshOffer())' in library,
         'the library shows the Signing section, refreshes and offers')
 app_entry = (app / 'MadeiraApp.swift').read_text()
 require('nonisolated static var enabled: Bool { MadeiraConfig.flag("MADEIRA_SIGNING_REFRESH", fallback: false) }' in signing
-        and 'if SigningRefresh.enabled, settingsShow("signing"' in library
+        and 'case .signing: return SigningRefresh.enabled' in settings_pages
         and 'if SigningRefresh.enabled { SigningAccountStore.takeIn() }' in app_entry
         and offer.count('if SigningRefresh.enabled { signing.libraryAppeared() }') == 2
         and block(signing, 'func libraryAppeared()').count('SigningAccountStore.takeIn()') <= 1,

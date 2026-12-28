@@ -50,6 +50,10 @@
 #include <mach/mach_vm.h>
 #include <servers/bootstrap.h>
 
+/* 11.22: struct context_data keeps x0-x17 in x0[18] and x19-x30 in x19[12] (x18 is the platform register). */
+#define IOS_CTX_X(c, i) (*((i) < 18 ? &(c)->integer.arm64_regs.x0[(i)] : &(c)->integer.arm64_regs.x19[(i) - 19]))
+
+
 static mach_port_t server_mach_port;
 
 void sigchld_callback(void)
@@ -374,12 +378,67 @@ done:
 
 extern int __pthread_kill( mach_port_t, int );
 
+/* madeira fix-marker: bcd-sendport-cache-1
+ * Port of Upstream Madeira #656 (TimmyTurner51) as carried by BCD 0.1.1009 (thebcd69,
+ * https://github.com/thebcd69/bcd-games commit 438afa4): cache the client thread's Mach send right on
+ * struct thread instead of extracting and releasing one for every signal.
+ * Madeira change (Dec 11 2026): OFF by default. env.MADEIRA_SENDPORT_CACHE = 1 in ONE game's own config
+ * turns it on; unset or 0 runs the code before this fix, unchanged. Read once per process. */
+static int ios_sendport_cache_on(void)
+{
+    static int state = -1;
+    if (state < 0)
+    {
+        const char *e = getenv( "MADEIRA_SENDPORT_CACHE" );
+        state = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+        fprintf( stderr, "[sendport-cache] rev=compat-sendport-cache-1 %s\n",
+                 state ? "on (MADEIRA_SENDPORT_CACHE=1)" : "off" );
+    }
+    return state;
+}
+
+/* Upstream Madeira #656 (TimmyTurner51): release a thread's cached Mach send right.
+ * Called from destroy_thread() and from the ESRCH path below, so the right is never leaked.
+ * With the switch off the field stays 0 and this returns at once. */
+void release_thread_send_port( struct thread *thread )
+{
+    if (!thread->ios_send_port) return;
+    mach_port_deallocate( mach_task_self(), (mach_port_t)thread->ios_send_port );
+    thread->ios_send_port = 0;
+}
+
 int send_thread_signal( struct thread *thread, int sig )
 {
     int ret = -1;
     mach_port_t process_port = get_process_port( thread->process );
 
-    if (thread->unix_pid != -1 && process_port)
+    if (thread->unix_pid != -1 && process_port && ios_sendport_cache_on())
+    {
+        mach_port_t port = (mach_port_t)thread->ios_send_port;
+
+        if (!port)
+        {
+            /* Derive the thread's send right ONCE and cache it on struct thread;
+             * released in destroy_thread() or on ESRCH below. */
+            mach_msg_type_name_t type;
+
+            if (!mach_port_extract_right( process_port, thread->unix_tid,
+                                          MACH_MSG_TYPE_COPY_SEND, &port, &type ))
+                thread->ios_send_port = (unsigned int)port;
+            else errno = ESRCH;
+        }
+
+        if (thread->ios_send_port)
+            ret = __pthread_kill( (mach_port_t)thread->ios_send_port, sig );
+
+        if (ret == -1 && errno == ESRCH) /* thread got killed */
+        {
+            release_thread_send_port( thread );
+            thread->unix_pid = -1;
+            thread->unix_tid = -1;
+        }
+    }
+    else if (thread->unix_pid != -1 && process_port)
     {
         mach_msg_type_name_t type;
         mach_port_t port;
@@ -435,7 +494,15 @@ int send_thread_signal( struct thread *thread, int sig )
  * one is derived rather than documented, so it is VALIDATED at runtime and any
  * implausible value makes the whole substitution fall through. */
 #define IOS_TEB_SYSCALL_FRAME_OFF  0x378
-#define IOS_TEB_KERNEL_STACK_OFF   0x3a8
+/* ml1122 (Wine 11.22): the kernel stack pointer is no longer in the TEB. The unix thread
+ * data moved to its own block (struct thread_data, unix_private.h): 64 KiB holding the
+ * header and the signal stack, then the 1 MiB kernel stack. virtual_ios.c init_teb()
+ * stores that block's address in teb_data.cpu_data[15] = TEB + 0x2f0 + 15*8 (the same
+ * slot signal_arm64_ios.c calls IOS_TEB_THREAD_DATA_SLOT), so the kernel stack base is
+ * that address + 0x10000. Still validated by the callers (kstack < frame, sp in range),
+ * so a wrong value falls through as before. */
+#define IOS_TEB_THREAD_DATA_OFF    0x368
+#define IOS_THREAD_DATA_KSTACK_OFF 0x10000
 /* struct syscall_frame (unix/signal_arm64.c): x[29] 000, fp 0e8, lr 0f0, sp 0f8,
  * pc 100, cpsr 108; sizeof == 0x330. */
 #define IOS_SCF_FP    0x0e8
@@ -443,6 +510,9 @@ int send_thread_signal( struct thread *thread, int sig )
 #define IOS_SCF_SP    0x0f8
 #define IOS_SCF_PC    0x100
 #define IOS_SCF_CPSR  0x108
+#define IOS_SCF_FPCR  0x128
+#define IOS_SCF_FPSR  0x12c
+#define IOS_SCF_V     0x130                    /* NEON128 v[32] */
 #define IOS_SCF_SIZE  0x330
 #define IOS_SCF_RESTORE_FLAGS 0x10c           /* syscall_frame.restore_flags */
 #define IOS_CTX_ARM64_CONTROL 0x00400001u     /* CONTEXT_ARM64 | CONTEXT_ARM64_CONTROL */
@@ -482,6 +552,16 @@ static int ios_safe_read( uint64_t addr, void *buf, unsigned int size )
                                 (mach_vm_size_t)size, (mach_vm_address_t)buf, &got ))
         return 0;
     return got == size;
+}
+
+/* kernel stack base of the thread that owns `teb` (see IOS_TEB_THREAD_DATA_OFF) */
+static int ios_read_kernel_stack( uint64_t teb, uint64_t *kstack )
+{
+    uint64_t data = 0;
+
+    if (!ios_safe_read( teb + IOS_TEB_THREAD_DATA_OFF, &data, 8 ) || !data || (data & 0xffff)) return 0;
+    *kstack = data + IOS_THREAD_DATA_KSTACK_OFF;
+    return 1;
 }
 
 /* ================= ml730 REAL THREAD SUSPENSION (opt-in) =================
@@ -557,6 +637,128 @@ static int rs_flag_ok( struct thread *thread, const char *who )
                  "-- refusing to act (uninitialized?)\n", thread->id, who, (unsigned)v );
     thread->ios_mach_suspended = 0;
     return 0;
+}
+
+/* madeira [suspend-lock-safe] (env MADEIRA_SUSPEND_LOCK_SAFE = 1 turns it on). rev=suspend-lock-safe-1.
+ *
+ * With MADEIRA_REAL_SUSPEND=1 a suspended thread really stops, wherever it is. A Unity IL2CPP game's garbage
+ * collector pauses every thread; when one of them is inside FEX and holds the code lock, the next code FEX has to
+ * translate for the collector (or for anyone it waits for) needs that same lock, and the thread that would resume
+ * the paused one never gets there: the picture stands still for good. Seen in the logs of five games, for example
+ * Cat Mail Co.: tid 0024 paused by tid 00f0 inside FEX as "read-holder[0]", and 00f0 in "[fexlock] STUCK write-wait"
+ * on the same lock.
+ *
+ * So before the pause is granted the target is halted for a moment and looked at. When it holds one of FEX's locks,
+ * is a writer queued for one (new readers are then refused; the counters are in the thread's TEB) or executes FEX's
+ * own code, it runs on and the request fails with STATUS_RETRY; NtSuspendThread asks again a moment later. The
+ * caller sees one slower SuspendThread. A thread that is still busy after SUSPEND_WAIT_LIMIT is paused as before,
+ * so nothing can wait here for ever.
+ *
+ * Returns 1: ask again later. 0: go ahead. -1: go ahead, and the target is halted once: call
+ * ios_suspend_probe_end() after the suspend, so that no moment is left in which it could take a lock.
+ * Nothing here allocates, locks or prints while the target is halted (see ml-erE206 below). */
+#define SUSPEND_WAIT_LIMIT  (TICKS_PER_SEC / 2)
+#define IOS_TEB_FEX_WRITE_HOLDS  0x16b8   /* Instrumentation[0]: exclusive locks held or queued for (WritePriorityMutex.h) */
+#define IOS_TEB_FEX_CODEBUF_LOCK 0x16e8   /* Instrumentation[6]: CodeBufferWriteMutex, its address while held */
+#define IOS_TEB_FEX_READ_HOLDS   0x16f0   /* Instrumentation[7]: shared holds */
+
+static struct { unsigned int tid; timeout_t since, last; } suspend_waits[32];
+
+/* The pause was granted: the next request for this thread starts its own half second. */
+static void suspend_wait_done( unsigned int tid )
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(suspend_waits); i++) if (suspend_waits[i].tid == tid) suspend_waits[i].tid = 0;
+}
+
+/* Count one refusal; 1 when this thread has been refused for SUSPEND_WAIT_LIMIT. */
+static int suspend_wait_over( unsigned int tid )
+{
+    static unsigned int given_up;
+    timeout_t now = monotonic_counter();
+    unsigned int i, slot = 0;
+
+    for (i = 0; i < ARRAY_SIZE(suspend_waits); i++)
+    {
+        if (suspend_waits[i].tid == tid) { slot = i; break; }
+        if (suspend_waits[i].last < suspend_waits[slot].last) slot = i;
+    }
+    /* another thread's slot, or an earlier request that ended long ago */
+    if (suspend_waits[slot].tid != tid || now - suspend_waits[slot].last > SUSPEND_WAIT_LIMIT)
+    {
+        suspend_waits[slot].tid = tid;
+        suspend_waits[slot].since = now;
+    }
+    suspend_waits[slot].last = now;
+    if (now - suspend_waits[slot].since < SUSPEND_WAIT_LIMIT) return 0;
+    suspend_waits[slot].tid = 0;
+    if (++given_up <= 16)
+        fprintf( stderr, "[suspend-safe] tid=%04x still holds a lock after %u ms: paused as it is rev=suspend-lock-safe-1\n",
+                 tid, (unsigned int)(SUSPEND_WAIT_LIMIT / 10000) );
+    return 1;
+}
+
+int ios_suspend_probe( struct thread *thread )
+{
+    extern int ios_jit_pool_pc_is_fex( uintptr_t pc );   /* virtual_ios.c, reads a table without a lock */
+    static unsigned int waits;
+    static int logged = -1;
+    const char *e = getenv( "MADEIRA_SUSPEND_LOCK_SAFE" );   /* env.MADEIRA_SUSPEND_LOCK_SAFE = 1 */
+    int on = e && e[0] == '1' && ios_real_suspend_enabled();
+    mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+    uint64_t writes = 0, codebuf = 0, teb = thread->teb;
+    unsigned int reads = 0;
+    int in_fex = 0;
+    mach_msg_type_name_t type;
+    arm_thread_state64_t arm;
+    mach_port_t port;
+
+    if (on != logged)
+    {
+        logged = on;
+        fprintf( stderr, "[suspend-safe] %s rev=suspend-lock-safe-1\n",
+                 on ? "on: a thread is paused only when it holds no FEX lock" : "off" );
+    }
+    if (!on || !teb || thread == current || thread->ios_mach_suspended) return 0;
+    if (thread->unix_pid == -1 || thread->unix_tid == (unsigned int)-1) return 0;
+    if (mach_port_extract_right( mach_task_self(), thread->unix_tid, MACH_MSG_TYPE_COPY_SEND, &port, &type )) return 0;
+    if (thread_suspend( port ))
+    {
+        mach_port_deallocate( mach_task_self(), port );
+        return 0;
+    }
+    /* thread_get_state also waits until the target has really stopped */
+    if (!thread_get_state( port, ARM_THREAD_STATE64, (thread_state_t)&arm, &count ))
+        in_fex = ios_jit_pool_pc_is_fex( (uintptr_t)arm.__pc );
+    ios_safe_read( teb + IOS_TEB_FEX_WRITE_HOLDS, &writes, sizeof(writes) );
+    ios_safe_read( teb + IOS_TEB_FEX_CODEBUF_LOCK, &codebuf, sizeof(codebuf) );
+    ios_safe_read( teb + IOS_TEB_FEX_READ_HOLDS, &reads, sizeof(reads) );
+    if (!writes && !codebuf && !reads && !in_fex)
+    {
+        mach_port_deallocate( mach_task_self(), port );
+        suspend_wait_done( thread->id );
+        return -1;
+    }
+    thread_resume( port );
+    mach_port_deallocate( mach_task_self(), port );
+    if (suspend_wait_over( thread->id )) return 0;
+    if (++waits <= 16 || !(waits & (waits - 1)))
+        fprintf( stderr, "[suspend-safe] #%u tid=%04x by=%04x not paused yet: read-holds=%u write-holds=%u "
+                 "codebuf=%d in-fex=%d rev=suspend-lock-safe-1\n", waits, thread->id, current ? current->id : 0,
+                 reads, (unsigned int)writes, codebuf != 0, in_fex );
+    return 1;
+}
+
+/* Take back the one halt that ios_suspend_probe() left in place. */
+void ios_suspend_probe_end( struct thread *thread )
+{
+    mach_msg_type_name_t type;
+    mach_port_t port;
+
+    if (mach_port_extract_right( mach_task_self(), thread->unix_tid, MACH_MSG_TYPE_COPY_SEND, &port, &type )) return;
+    thread_resume( port );
+    mach_port_deallocate( mach_task_self(), port );
 }
 
 /* Apply ONE persistent Mach hold. Idempotent per thread. */
@@ -683,7 +885,7 @@ static uint64_t ios_wow_syscall_frame( struct thread *thread, uint64_t sp )
 
     if (!thread->teb) return 0;
     if (!ios_safe_read( (uint64_t)thread->teb + IOS_TEB_SYSCALL_FRAME_OFF, &frame, 8 ) ||
-        !ios_safe_read( (uint64_t)thread->teb + IOS_TEB_KERNEL_STACK_OFF, &kstack, 8 ))
+        !ios_read_kernel_stack( (uint64_t)thread->teb, &kstack ))
         return 0;
     if (!frame || !kstack || (frame & 7) || kstack >= frame || sp < kstack || sp > frame) return 0;
     return frame;
@@ -791,9 +993,9 @@ int ios_apply_resume_context( struct thread *thread, const struct context_data *
         if (native->flags & SERVER_CTX_INTEGER)
         {
             for (i = 0; i < 29; i++)
-                if (i != 18) *(uint64_t *)(f + i * 8) = native->integer.arm64_regs.x[i];
-            *(uint64_t *)(f + IOS_SCF_FP) = native->integer.arm64_regs.x[29];
-            *(uint64_t *)(f + IOS_SCF_LR) = native->integer.arm64_regs.x[30];
+                if (i != 18) *(uint64_t *)(f + i * 8) = IOS_CTX_X( native, i );
+            *(uint64_t *)(f + IOS_SCF_FP) = native->integer.arm64_regs.x19[10];
+            *(uint64_t *)(f + IOS_SCF_LR) = native->integer.arm64_regs.x19[11];
         }
         *(uint64_t *)(f + IOS_SCF_SP)   = native->ctl.arm64_regs.sp;
         *(uint64_t *)(f + IOS_SCF_PC)   = native->ctl.arm64_regs.pc;
@@ -876,6 +1078,102 @@ done:
  * resuming in between. Snapshot-only callers leave it NULL. */
 struct thread *ios_pending_persistent_hold;
 
+/* MADEIRA_CTX_FP=0: a cross-thread GetThreadContext returns zeroed vector registers, as
+ * before. madeira.cfg (and the game's own lines) are read first: this server starts before
+ * the app exports env.* lines (ml1236) and runs again for the next session. The answer is
+ * kept for a second: madeira_cfg_get reads the config files, and a program that samples
+ * its threads' contexts often (a garbage collector, a profiler) would otherwise put that
+ * file I/O on every capture, inside the single-threaded server. */
+static int ios_ctx_fp_enabled(void)
+{
+    static timeout_t checked_at;
+    static int enabled = 1;
+    char buf[16];
+    const char *e;
+
+    if (checked_at && monotonic_time - checked_at < TICKS_PER_SEC) return enabled;
+    e = madeira_cfg_get( "env.MADEIRA_CTX_FP", buf, sizeof(buf) ) ? buf : getenv( "MADEIRA_CTX_FP" );
+    enabled = !(e && e[0] == '0');
+    checked_at = monotonic_time ? monotonic_time : 1;
+    return enabled;
+}
+
+/* madeira [getctx-guest]: MADEIRA_CTX_FRAME=0 turns the ml716 syscall-frame context off (on by
+ * default). Read and cached exactly like ios_ctx_fp_enabled above. */
+static int ios_ctx_frame_enabled(void)
+{
+    static timeout_t checked_at;
+    static int enabled = 1;
+    char buf[16];
+    const char *e;
+
+    if (checked_at && monotonic_time - checked_at < TICKS_PER_SEC) return enabled;
+    e = madeira_cfg_get( "env.MADEIRA_CTX_FRAME", buf, sizeof(buf) ) ? buf : getenv( "MADEIRA_CTX_FRAME" );
+    enabled = !(e && e[0] == '0');
+    if (!checked_at)
+        fprintf( stderr, "[getctx-guest] rev=getctx-guest-2 wineserver syscall-frame context %s\n",
+                 enabled ? "on" : "off (MADEIRA_CTX_FRAME=0)" );
+    checked_at = monotonic_time ? monotonic_time : 1;
+    return enabled;
+}
+
+/* ml-erE206: NOTHING THAT ALLOCATES OR LOCKS WHILE THE TARGET IS MACH-SUSPENDED.
+ * The target runs in this task. If it was stopped holding the malloc zone lock or
+ * the stderr FILE lock, a madeira_cfg_get (malloc + file I/O, ios_ctx_fp_enabled /
+ * ios_ctx_frame_enabled) or an fprintf between thread_suspend and thread_resume
+ * blocks the server thread for good, and the whole session with it. So the
+ * switches are read before the suspend and the two capped log lines are printed
+ * after the resume, from the values already captured.
+ * env.MADEIRA_GETCTX_SAFE_WINDOW = 0 restores the old order (read once). */
+static int ios_getctx_safe_window(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_GETCTX_SAFE_WINDOW" );
+        on = !(e && e[0] == '0' && !e[1]);
+        fprintf( stderr, "[srv-getctx] ml-erE206 safe window %s\n",
+                 on ? "on" : "off (MADEIRA_GETCTX_SAFE_WINDOW=0)" );
+    }
+    return on;
+}
+
+/* madeira [getctx-x18], opt-in: env.MADEIRA_GETCTX_X18 = 1 (read once); ntdll reads the same switch */
+static int ios_getctx_x18(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_GETCTX_X18" );
+        on = e && e[0] == '1' && !e[1];
+    }
+    return on;
+}
+
+static void ios_log_ctx_frame( int n_sub, struct thread *thread, uint64_t mach_pc, uint64_t sp,
+                               uint64_t frame, uint64_t fpc, uint64_t fsp )
+{
+    fprintf( stderr, "[ctx-frame] ml716 #%d tid=%04x source=syscall-frame "
+             "mach_pc=%p sp=%p inside_syscall=1 frame=%p frame_pc=%p frame_sp=%p\n",
+             n_sub, thread->id, (void *)(uintptr_t)mach_pc,
+             (void *)(uintptr_t)sp, (void *)(uintptr_t)frame,
+             (void *)(uintptr_t)fpc, (void *)(uintptr_t)fsp );
+}
+
+static void ios_log_srv_getctx( int n_ctx, struct thread *thread, struct context_data *native,
+                                struct context_data *wow, int have_native )
+{
+    fprintf( stderr, "[srv-getctx] ml715 #%d tid=%04x teb=%p native_pc=%p native_sp=%p | "
+             "saved_amd64 flags=%08x rip=%p rsp=%p | have_native=%d\n",
+             n_ctx, thread->id, (void *)(uintptr_t)thread->teb,
+             (void *)(uintptr_t)(have_native ? native->ctl.arm64_regs.pc : 0),
+             (void *)(uintptr_t)(have_native ? native->ctl.arm64_regs.sp : 0),
+             wow ? wow->flags : 0,
+             (void *)(uintptr_t)(wow ? wow->ctl.x86_64_regs.rip : 0),
+             (void *)(uintptr_t)(wow ? wow->ctl.x86_64_regs.rsp : 0),
+             have_native );
+}
+
 int ios_fill_thread_context( struct thread *thread,
                              struct context_data *native,
                              struct context_data *wow )
@@ -886,11 +1184,24 @@ int ios_fill_thread_context( struct thread *thread,
     mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
     kern_return_t kr;
     int have_native = 0;
+    /* ml-erE206: -1 = read inside the window (old order) */
+    int safe, x18_on, fp_on = -1, frame_on = -1, keep_on = -1, log_sub = 0, log_ctx = 0;
+    uint64_t sub_pc = 0, sub_sp = 0, sub_frame = 0, sub_fpc = 0, sub_fsp = 0;
 
     if (thread->unix_pid == -1 || thread->unix_tid == (unsigned int)-1) return 0;
     if (mach_port_extract_right( mach_task_self(), thread->unix_tid,
                                  MACH_MSG_TYPE_COPY_SEND, &port, &type ))
         return 0;
+
+    x18_on = ios_getctx_x18();   /* before the suspend: the first call reads the environment */
+    safe = ios_getctx_safe_window();
+    if (safe)   /* ml-erE206: the same calls, in the same order, before the suspend */
+    {
+        fp_on = ios_ctx_fp_enabled();
+        frame_on = ios_ctx_frame_enabled();
+        keep_on = ios_pending_persistent_hold == thread && ios_real_suspend_enabled() &&
+                  rs_flag_ok( thread, "capture" );
+    }
 
     if (thread_suspend( port )) { mach_port_deallocate( mach_task_self(), port ); return 0; }
 
@@ -903,10 +1214,66 @@ int ios_fill_thread_context( struct thread *thread,
         native->ctl.arm64_regs.sp     = arm.__sp;
         native->ctl.arm64_regs.pc     = arm.__pc;
         native->ctl.arm64_regs.pstate = arm.__cpsr;
-        for (i = 0; i < 29; i++) native->integer.arm64_regs.x[i] = arm.__x[i];
-        native->integer.arm64_regs.x[29] = arm.__fp;
-        native->integer.arm64_regs.x[30] = arm.__lr;
+        for (i = 0; i < 29; i++) if (i != 18) IOS_CTX_X( native, i ) = arm.__x[i];
+        native->integer.arm64_regs.x19[10] = arm.__fp;
+        native->integer.arm64_regs.x19[11] = arm.__lr;
+        /* madeira [getctx-x18]: the target's TEB, which ntdll's [getctx-guest] rebuild starts from. x18 itself is
+         * skipped above, so the rebuild saw 0 and always refused. */
+        if (x18_on)
+        {
+            native->tls.arm64_x18 = thread->teb;
+            native->flags |= SERVER_CTX_TLS;
+        }
         have_native = 1;
+    }
+
+    /* The vector registers too: without them every cross-thread floating-point context
+     * came back zeroed. FEX keeps guest XMM0-15 in V0-V15 under ARM64EC, the same mapping
+     * the ARM64EC ABI uses, so these are the guest's XMM registers. One engine moves
+     * code between threads this way: a thread loads it into XMM13, and the main thread
+     * reads its floating-point context into a CONTEXT in the image and jumps to the
+     * XMM13 slot. A thread blocked in a syscall is overridden below from the saved frame.
+     * MADEIRA_CTX_FP=0 restores the zeroed vector registers. */
+    if (have_native && (fp_on >= 0 ? fp_on : ios_ctx_fp_enabled()))   /* ml-erE206 */
+    {
+        arm_neon_state64_t neon;
+        mach_msg_type_number_t ncount = ARM_NEON_STATE64_COUNT;
+
+        if (!thread_get_state( port, ARM_NEON_STATE64, (thread_state_t)&neon, &ncount ))
+        {
+            unsigned int i;
+            for (i = 0; i < 32; i++)
+            {
+                native->fp.arm64_regs.q[i].low  = (uint64_t)neon.__v[i];
+                native->fp.arm64_regs.q[i].high = (uint64_t)(neon.__v[i] >> 64);
+            }
+            native->fp.arm64_regs.fpcr = neon.__fpcr;
+            native->fp.arm64_regs.fpsr = neon.__fpsr;
+            native->flags |= SERVER_CTX_FLOATING_POINT;
+        }
+    }
+
+    /* Inside a syscall the live vector registers belong to Unix code, which may have
+     * clobbered them; the dispatcher saved the guest's at entry. Same validation as the
+     * ml716 frame substitution below, but not behind its opt-in: only FP is replaced.
+     * A Unix call saves only q8-q15 in that frame, so inside one, q0-q7 are the values of
+     * the thread's last syscall. */
+    if (have_native && thread->teb && (native->flags & SERVER_CTX_FLOATING_POINT))
+    {
+        uint64_t frame = 0, kstack = 0;
+        uint64_t sp = native->ctl.arm64_regs.sp;
+        if (ios_safe_read( (uint64_t)thread->teb + IOS_TEB_SYSCALL_FRAME_OFF, &frame, 8 ) &&
+            ios_read_kernel_stack( (uint64_t)thread->teb, &kstack ) &&
+            frame && kstack && !(frame & 7) && kstack < frame && sp >= kstack && sp <= frame)
+        {
+            unsigned char f[IOS_SCF_SIZE];
+            if (ios_safe_read( frame, f, sizeof(f) ))
+            {
+                memcpy( native->fp.arm64_regs.q, f + IOS_SCF_V, sizeof(native->fp.arm64_regs.q) );
+                native->fp.arm64_regs.fpcr = *(uint32_t *)(f + IOS_SCF_FPCR);
+                native->fp.arm64_regs.fpsr = *(uint32_t *)(f + IOS_SCF_FPSR);
+            }
+        }
     }
 
     /* ml716: A THREAD PARKED INSIDE A SYSCALL MUST REPORT ITS SYSCALL FRAME.
@@ -931,23 +1298,20 @@ int ios_fill_thread_context( struct thread *thread,
      * RtlIsEcCode() is deliberately not called here: that is a PE-side export and this is
      * native Unix code (ml613). The frame PC is classified later, in the EC wrapper.
      *
-     * Opt-in via MADEIRA_CTX_FRAME=1 while it is unproven. Every validation failure falls
-     * through to the old behaviour rather than inventing state. */
+     * madeira [getctx-guest] rev=getctx-guest-2: on by default now (MADEIRA_CTX_FRAME = 0 turns
+     * it off), read like MADEIRA_CTX_FP (madeira.cfg first, then the environment). It was opt-in
+     * (MADEIRA_CTX_FRAME=1) while unproven; Overwatch 2's 0.2.92 log has a thread suspended in
+     * libsystem_kernel whose x64 context came back as that Mach-O pc. Every validation failure
+     * falls through to the old behaviour rather than inventing state. */
     if (have_native)
     {
-        static int ctx_frame_env = -1;
-        if (ctx_frame_env < 0)
-        {
-            const char *e = getenv( "MADEIRA_CTX_FRAME" );
-            ctx_frame_env = (e && e[0] == '1') ? 1 : 0;
-        }
-        if (ctx_frame_env && thread->teb)
+        if ((frame_on >= 0 ? frame_on : ios_ctx_frame_enabled()) && thread->teb)   /* ml-erE206 */
         {
             uint64_t frame = 0, kstack = 0;
             uint64_t sp = native->ctl.arm64_regs.sp;
             uint64_t mach_pc = native->ctl.arm64_regs.pc;   /* before substitution */
             if (ios_safe_read( (uint64_t)thread->teb + IOS_TEB_SYSCALL_FRAME_OFF, &frame, 8 ) &&
-                ios_safe_read( (uint64_t)thread->teb + IOS_TEB_KERNEL_STACK_OFF, &kstack, 8 ) &&
+                ios_read_kernel_stack( (uint64_t)thread->teb, &kstack ) &&
                 frame && kstack && !(frame & 7) && kstack < frame &&
                 sp >= kstack && sp <= frame)
             {
@@ -961,18 +1325,21 @@ int ios_fill_thread_context( struct thread *thread,
                         unsigned int i;
                         static int n_sub;
                         for (i = 0; i < 29; i++)
-                            native->integer.arm64_regs.x[i] = *(uint64_t *)(f + i * 8);
-                        native->integer.arm64_regs.x[29] = *(uint64_t *)(f + IOS_SCF_FP);
-                        native->integer.arm64_regs.x[30] = *(uint64_t *)(f + IOS_SCF_LR);
+                            if (i != 18) IOS_CTX_X( native, i ) = *(uint64_t *)(f + i * 8);
+                        native->integer.arm64_regs.x19[10] = *(uint64_t *)(f + IOS_SCF_FP);
+                        native->integer.arm64_regs.x19[11] = *(uint64_t *)(f + IOS_SCF_LR);
                         native->ctl.arm64_regs.sp     = fsp;
                         native->ctl.arm64_regs.pc     = fpc;
                         native->ctl.arm64_regs.pstate = *(uint32_t *)(f + IOS_SCF_CPSR);
                         if (n_sub++ < 48)
-                            fprintf( stderr, "[ctx-frame] ml716 #%d tid=%04x source=syscall-frame "
-                                     "mach_pc=%p sp=%p inside_syscall=1 frame=%p frame_pc=%p frame_sp=%p\n",
-                                     n_sub, thread->id, (void *)(uintptr_t)mach_pc,
-                                     (void *)(uintptr_t)sp, (void *)(uintptr_t)frame,
-                                     (void *)(uintptr_t)fpc, (void *)(uintptr_t)fsp );
+                        {
+                            if (!safe) ios_log_ctx_frame( n_sub, thread, mach_pc, sp, frame, fpc, fsp );
+                            else   /* ml-erE206: printed after the resume */
+                            {
+                                log_sub = n_sub; sub_pc = mach_pc; sub_sp = sp;
+                                sub_frame = frame; sub_fpc = fpc; sub_fsp = fsp;
+                            }
+                        }
                     }
                 }
             }
@@ -1049,15 +1416,10 @@ int ios_fill_thread_context( struct thread *thread,
     {
         static int n_ctx;
         if (n_ctx++ < 48)
-            fprintf( stderr, "[srv-getctx] ml715 #%d tid=%04x teb=%p native_pc=%p native_sp=%p | "
-                     "saved_amd64 flags=%08x rip=%p rsp=%p | have_native=%d\n",
-                     n_ctx, thread->id, (void *)(uintptr_t)thread->teb,
-                     (void *)(uintptr_t)(have_native ? native->ctl.arm64_regs.pc : 0),
-                     (void *)(uintptr_t)(have_native ? native->ctl.arm64_regs.sp : 0),
-                     wow ? wow->flags : 0,
-                     (void *)(uintptr_t)(wow ? wow->ctl.x86_64_regs.rip : 0),
-                     (void *)(uintptr_t)(wow ? wow->ctl.x86_64_regs.rsp : 0),
-                     have_native );
+        {
+            if (!safe) ios_log_srv_getctx( n_ctx, thread, native, wow, have_native );
+            else log_ctx = n_ctx;   /* ml-erE206: printed after the resume */
+        }
     }
 
     /* ml730: if this capture IS the first logical suspend, keep the halt we
@@ -1065,8 +1427,8 @@ int ios_fill_thread_context( struct thread *thread,
      * exactly where the target would leave its blocking region. A snapshot-only
      * capture (ios_pending_persistent_hold == NULL) resumes as it always did,
      * and never releases a hold established by an earlier suspend. */
-    if (ios_pending_persistent_hold == thread && ios_real_suspend_enabled() &&
-        rs_flag_ok( thread, "capture" ) && !thread->ios_mach_suspended)
+    if ((keep_on >= 0 ? keep_on : (ios_pending_persistent_hold == thread && ios_real_suspend_enabled() &&
+         rs_flag_ok( thread, "capture" ))) && !thread->ios_mach_suspended)   /* ml-erE206 */
     {
         thread->ios_mach_suspended = 1;   /* inherit THIS thread_suspend(): do not resume */
         rs_holds++;
@@ -1080,9 +1442,76 @@ int ios_fill_thread_context( struct thread *thread,
     }
     mach_port_deallocate( mach_task_self(), port );
 
+    /* ml-erE206: the target runs again (unless a persistent hold was kept on purpose,
+     * MADEIRA_REAL_SUSPEND=1, which is opt-in for this very risk: :528-531). */
+    if (log_sub) ios_log_ctx_frame( log_sub, thread, sub_pc, sub_sp, sub_frame, sub_fpc, sub_fsp );
+    if (log_ctx) ios_log_srv_getctx( log_ctx, thread, native, wow, have_native );
+
     return have_native;
 }
+
+/* madeira [report-trace] (log only, per game): env.MADEIRA_REPORT_TRACE = 1; unset or 0: off */
+static int ios_report_trace_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv( "MADEIRA_REPORT_TRACE" ); on = e && e[0] == '1'; }
+    return on;
+}
+
+/* madeira [ctx-sp] log only. What GetThreadContext is about to answer for a 64-bit thread, next to a fresh look at it.
+ * stale: the answer is an older snapshot; lost: bytes of live stack below the answered stack pointer, which a garbage
+ * collector will not scan; outside: the answer is not in the thread's stack at all. The first 40, then every 256th. */
+void ios_ctx_sp_trace( struct thread *thread, const struct context_data *said )
+{
+    static unsigned int asked, stale, outside, bad, worst;
+    struct context_data now;
+    uint64_t base = 0, limit = 0, sp = said->ctl.arm64_regs.sp, rsp, lost = 0;
+    char line[240];
+    int out, n;
+
+    if (!ios_report_trace_on()) return;
+    memset( &now, 0, sizeof(now) );
+    now.machine = said->machine;
+    if (!thread->teb || !ios_fill_thread_context( thread, &now, NULL )) return;
+    if (!ios_safe_read( (uint64_t)thread->teb + 0x08, &base, 8 ) ||
+        !ios_safe_read( (uint64_t)thread->teb + 0x10, &limit, 8 )) return;
+    asked++;
+    rsp = now.ctl.arm64_regs.sp;
+    if (rsp < limit || rsp >= base) rsp = IOS_CTX_X( &now, 23 );   /* translated code: the guest RSP is x23 */
+    out = sp < limit || sp >= base;
+    if (!out && rsp >= limit && rsp < sp) lost = sp - rsp;
+    if (!out && !lost) return;
+    if (out) outside++;
+    else stale++;
+    if (lost > worst) worst = lost;
+    if (++bad > 40 && bad % 256) return;
+    /* no stdio: with real suspension a held thread may own its lock */
+    n = snprintf( line, sizeof(line), "[ctx-sp] #%u tid=%04x by=%04x answer=%llx now=%llx stack=%llx-%llx outside=%d lost=%llu | "
+                  "asked=%u outside=%u stale=%u worst=%u real=%d\n", bad, thread->id, current ? current->id : 0,
+                  (unsigned long long)sp, (unsigned long long)rsp, (unsigned long long)limit, (unsigned long long)base,
+                  out, (unsigned long long)lost, asked, outside, stale, worst, ios_real_suspend_enabled() );
+    if (n > 0) write( 2, line, min( n, (int)sizeof(line) - 1 ));
+}
 #endif  /* WINE_IOS */
+
+/* madeira [partial-copy] (env MADEIRA_SRV_PARTIAL_COPY = 0 turns it off). rev=partial-copy-1.
+ * Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine 9df1933a57 (0147) "server: Report
+ * unreadable memory as a partial copy on macOS" (LGPL-2.1, https://github.com/metalsharp/MetalSharp-Wine).
+ * NtReadVirtualMemory through a real process handle (anything but GetCurrentProcess(), which ntdll
+ * reads itself) of an address that is not mapped returned STATUS_ACCESS_VIOLATION, where Windows returns
+ * STATUS_PARTIAL_COPY. Here that path is live for pseudo-processes of this task (ml1003 local reads).
+ * Read on every use, as MADEIRA_REAL_SUSPEND is (this server runs again for the app's next session);
+ * logged when it changes. Only reached on a failed read, so the getenv costs nothing in the common case. */
+static int ios_partial_copy_enabled(void)
+{
+    static int logged = -1;
+    const char *e = getenv( "MADEIRA_SRV_PARTIAL_COPY" );
+    int on = !(e && e[0] == '0');
+
+    if (on != __atomic_exchange_n( &logged, on, __ATOMIC_RELAXED ))
+        fprintf( stderr, "[partial-copy] rev=partial-copy-1 %s\n", on ? "on" : "off (MADEIRA_SRV_PARTIAL_COPY=0)" );
+    return on;
+}
 
 /* read data from a process memory space */
 int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, char *dest )
@@ -1130,7 +1559,12 @@ int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t 
     }
 
     ret = mach_vm_read_overwrite( process_port, (mach_vm_address_t)ptr, (mach_vm_size_t)size, (mach_vm_address_t)dest, &bytes_read );
-    mach_set_error( ret );
+    /* madeira [partial-copy] Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine 9df1933a57
+     * (0147, LGPL-2.1): memory that is not mapped or not readable is what ReadProcessMemory reports as a
+     * partial copy, as Windows and the ptrace implementation do */
+    if ((ret == KERN_INVALID_ADDRESS || ret == KERN_PROTECTION_FAILURE) && ios_partial_copy_enabled())
+        set_error( STATUS_PARTIAL_COPY );
+    else mach_set_error( ret );
     return (ret == KERN_SUCCESS);
 }
 

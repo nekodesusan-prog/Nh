@@ -40,9 +40,9 @@ def block(start, end="\n}\n"):
 res = block("struct mad_resource {", "\n};\n")
 check("struct mad_resource carries metal_bytes", "UINT64 metal_bytes;" in res)
 
-create = block("static HRESULT mad_create_resource_at(struct mad_device *d, D3D12_HEAP_TYPE heap_type,\n"
+create = block("static HRESULT mad_create_resource_ex(struct mad_device *d, D3D12_HEAP_TYPE heap_type,\n"
                "                                      const D3D12_RESOURCE_DESC *desc, REFIID riid, void **out,\n"
-               "                                      struct mad_memheap *ph, UINT64 poff) {")
+               "                                      struct mad_memheap *ph, UINT64 poff, int reserved) {")
 acct = create[create.index("if (!r->placed_heap) {   /* ml1057"):]
 acct = acct[:acct.index("hr = res_QI(")]
 check("standalone textures only: not placed in an application heap, not in a runtime texture heap",
@@ -72,8 +72,9 @@ check("ring chunks counted when a new one is made, after the pool and the failur
 heap = block("static HRESULT STDMETHODCALLTYPE device_CreateHeap(ID3D12Device *This, const D3D12_HEAP_DESC *desc,")
 mrel = block("static ULONG STDMETHODCALLTYPE memheap_Release(ID3D12Heap *This) {")
 check("placement heaps count while the application holds them",
-      "if (h->mtl) { mad_resident(hd, h->mtl); InterlockedExchangeAdd64(&g_mheap_bytes, (LONG64)desc->SizeInBytes); }" in heap
-      and "InterlockedExchangeAdd64(&g_mheap_bytes, -(LONG64)h->desc.SizeInBytes);" in mrel
+      "mad_memheap_make(hd, h);" in heap   # d3d12-heap-va-align: made and counted in one place
+      and "if (h->mtl) { mad_resident(d, h->mtl); InterlockedExchangeAdd64(&g_mheap_bytes, (LONG64)want); }" in src
+      and "InterlockedExchangeAdd64(&g_mheap_bytes, -(LONG64)h->msize);" in mrel
       and mrel.index("if (h->mtl) {") < mrel.index("g_mheap_bytes"))
 
 clock = src[src.index("/* ml1150: the memory census on a clock"):]

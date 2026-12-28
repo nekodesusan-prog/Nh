@@ -59,15 +59,16 @@
  * wg_parser_apple_ios.c) for the Media Foundation source; MADEIRA_WG_VIDEO=0
  * restores the MP3/WAV-only parser.
  *
- * wg_transform_create also REFUSES anything that is not a WMA family stream.
- * winegstreamer's other transforms (aac, h264, wmv, the resampler, the colour
- * converter) are real GStreamer pipelines with no libavcodec replacement here,
- * and a transform that accepts an H.264 stream and then emits nothing is worse
- * for the caller than one that never opened.
+ * wg_transform_create also REFUSES anything that is not a WMA family stream,
+ * H.264 / AAC (wg_transform_avc_ios.c) or Windows Media video
+ * (wg_transform_wmv_ios.c).  winegstreamer's other transforms are real
+ * GStreamer pipelines with no replacement here, and a transform that accepts a
+ * stream and then emits nothing is worse for the caller than one that never
+ * opened.
  *
  * DECODING
  * --------
- * libavcodec, from build/ffmpeg/build.sh (FFmpeg 7.1.1, LGPL configuration:
+ * libavcodec, from build/ffmpeg/build.sh (FFmpeg 7.1.5, LGPL configuration:
  * --disable-gpl --disable-nonfree, wmav1/wmav2/wmapro/wmalossless/xma1/xma2
  * only).  The input media type is a WAVEFORMATEX -- wg_media_type_from_mf()
  * produces it with MFCreateWaveFormatExFromMFMediaType -- so the codec id,
@@ -506,6 +507,11 @@ static int wma_diag_on( void )
 
 static unsigned int wma_av_log_count;
 
+/* The WMV transform's decoders (wg_transform_wmv_ios.c) are the wg_parser
+ * core's, opened with this instead of MAV_DECODER_MARKER. */
+static const char wmv_decoder_marker;
+#define WMV_DECODER_MARKER ((void *)&wmv_decoder_marker)
+
 /* ml1980: the same callback serves the wg_parser core, whose demuxer and
  * decoder contexts are told apart by their class (the demuxer / its I/O) or
  * by the marker the core leaves in AVCodecContext.opaque, so a parser
@@ -520,6 +526,9 @@ static const char *av_log_owner( void *avcl )
     if (!strcmp( cls->class_name, "AVCodecContext" )
         && ((AVCodecContext *)avcl)->opaque == MAV_DECODER_MARKER)
         return "[wg-parser] av:";
+    if (!strcmp( cls->class_name, "AVCodecContext" )
+        && ((AVCodecContext *)avcl)->opaque == WMV_DECODER_MARKER)
+        return "[wmv] av:";
     return "[wma] av:";
 }
 
@@ -1604,6 +1613,13 @@ static void report_failures( struct wma_transform *transform )
     transform->short_tail_dropped = 0;
 }
 
+/* MADEIRA avc-transform: H.264 / AAC on VideoToolbox / AudioToolbox
+ * (MADEIRA_WG_AVC_TRANSFORM=0 turns it off). */
+#include "wg_transform_avc_ios.c"
+/* MADEIRA wmv-transform: WMV1/2/3, WMVA and WVC1 on libavcodec
+ * (MADEIRA_WG_WMV_TRANSFORM=0 turns it off). */
+#include "wg_transform_wmv_ios.c"
+
 /***********************************************************************
  *           wg_transform_create
  */
@@ -1620,10 +1636,12 @@ static NTSTATUS transform_create( struct wg_transform_create_params *params )
 
     params->transform = 0;
 
+    if (avc_wants( params )) return avc_transform_create( params );
+    if (wmv_wants( params )) return wmv_create( params );
+
     if (!in || !out)
     {
-        /* Video, or a malformed block: winegstreamer's other transforms live
-         * here too and this port has no replacement for them. */
+        /* A malformed block, or an input or output no transform here takes. */
         return STATUS_NOT_SUPPORTED;
     }
 
@@ -1791,7 +1809,10 @@ fail:
 static NTSTATUS transform_destroy( wg_transform_t handle )
 {
     struct wma_transform *transform = get_transform( handle );
+    struct avc_transform *avc = avc_get( handle );
 
+    if (avc) return avc_transform_destroy( avc );
+    if (get_wmv_transform( handle )) return wmv_destroy( handle );
     if (!transform) return STATUS_INVALID_HANDLE;
 
     pthread_mutex_lock( &transform->lock );
@@ -1828,8 +1849,11 @@ static NTSTATUS transform_push_data( wg_transform_t handle, struct wg_sample *sa
                                      const void *data, HRESULT *result )
 {
     struct wma_transform *transform = get_transform( handle );
+    struct avc_transform *avc = avc_get( handle );
     NTSTATUS status;
 
+    if (avc && sample) return avc_transform_push( avc, sample, data, result );
+    if (get_wmv_transform( handle )) return wmv_push_data( handle, sample, data, result );
     if (!transform || !sample) return STATUS_INVALID_HANDLE;
     /* No fake success: bytes with nowhere to read
      * them from is a caller bug, and quietly accepting them would look like a
@@ -1899,8 +1923,11 @@ static NTSTATUS transform_read_data( wg_transform_t handle, struct wg_sample *sa
                                      void *data, HRESULT *result )
 {
     struct wma_transform *transform = get_transform( handle );
+    struct avc_transform *avc = avc_get( handle );
     size_t avail, copy, frames;
 
+    if (avc && sample) return avc_transform_read( avc, sample, data, result );
+    if (get_wmv_transform( handle )) return wmv_read_data( handle, sample, data, result );
     if (!transform || !sample) return STATUS_INVALID_HANDLE;
     /* Consuming PCM into a buffer that does not exist would lose it silently. */
     if (sample->max_size && !data) return STATUS_INVALID_PARAMETER;
@@ -1965,8 +1992,11 @@ static NTSTATUS transform_read_data( wg_transform_t handle, struct wg_sample *sa
 static NTSTATUS transform_get_output_type( wg_transform_t handle, struct wg_media_type *type )
 {
     struct wma_transform *transform = get_transform( handle );
+    struct avc_transform *avc = avc_get( handle );
     UINT32 size;
 
+    if (avc) return avc_transform_get_output_type( avc, type );
+    if (get_wmv_transform( handle )) return wmv_get_output_type( handle, type );
     if (!transform) return STATUS_INVALID_HANDLE;
 
     pthread_mutex_lock( &transform->lock );
@@ -1996,6 +2026,8 @@ static NTSTATUS transform_set_output_type( wg_transform_t handle, const struct w
     BYTE *copy;
     UINT tag;
 
+    if (avc_get( handle )) return avc_transform_set_output_type( avc_get( handle ), type );
+    if (get_wmv_transform( handle )) return wmv_set_output_type( handle, type );
     if (!transform) return STATUS_INVALID_HANDLE;
     if (!out) return STATUS_NOT_SUPPORTED;
 
@@ -2100,6 +2132,10 @@ static NTSTATUS wma_transform_get_status( void *args )
     struct wg_transform_get_status_params *params = args;
     struct wma_transform *transform = get_transform( params->transform );
 
+    if (avc_get( params->transform ))
+        return avc_transform_get_status( avc_get( params->transform ), &params->accepts_input );
+    if (get_wmv_transform( params->transform ))
+        return wmv_get_status( params->transform, &params->accepts_input );
     if (!transform) return STATUS_INVALID_HANDLE;
     pthread_mutex_lock( &transform->lock );
     params->accepts_input = (transform->pcm_len == transform->pcm_pos);
@@ -2112,6 +2148,8 @@ static NTSTATUS wma_transform_drain( void *args )
     struct wma_transform *transform = get_transform( *(wg_transform_t *)args );
     NTSTATUS status;
 
+    if (avc_get( *(wg_transform_t *)args )) return avc_transform_drain( avc_get( *(wg_transform_t *)args ) );
+    if (get_wmv_transform( *(wg_transform_t *)args )) return wmv_drain( *(wg_transform_t *)args );
     if (!transform) return STATUS_INVALID_HANDLE;
     pthread_mutex_lock( &transform->lock );
     WMA_LOG( "drain: transform=%p after %u packets\n", transform, transform->packet_count );
@@ -2141,6 +2179,8 @@ static NTSTATUS wma_transform_flush( void *args )
 {
     struct wma_transform *transform = get_transform( *(wg_transform_t *)args );
 
+    if (avc_get( *(wg_transform_t *)args )) return avc_transform_flush( avc_get( *(wg_transform_t *)args ) );
+    if (get_wmv_transform( *(wg_transform_t *)args )) return wmv_flush( *(wg_transform_t *)args );
     if (!transform) return STATUS_INVALID_HANDLE;
     pthread_mutex_lock( &transform->lock );
     report_failures( transform );
@@ -2220,7 +2260,9 @@ C_ASSERT( (int)MAV_FMT_U8 == (int)WG_AUDIO_FORMAT_U8 && (int)MAV_FMT_S16 == (int
 C_ASSERT( (int)MAV_PIX_BGRA == (int)WG_VIDEO_FORMAT_BGRA && (int)MAV_PIX_BGRx == (int)WG_VIDEO_FORMAT_BGRx
           && (int)MAV_PIX_RGBA == (int)WG_VIDEO_FORMAT_RGBA && (int)MAV_PIX_I420 == (int)WG_VIDEO_FORMAT_I420
           && (int)MAV_PIX_NV12 == (int)WG_VIDEO_FORMAT_NV12 && (int)MAV_PIX_YUY2 == (int)WG_VIDEO_FORMAT_YUY2
-          && (int)MAV_PIX_YV12 == (int)WG_VIDEO_FORMAT_YV12 );
+          && (int)MAV_PIX_YV12 == (int)WG_VIDEO_FORMAT_YV12 && (int)MAV_PIX_BGR == (int)WG_VIDEO_FORMAT_BGR
+          && (int)MAV_PIX_RGB15 == (int)WG_VIDEO_FORMAT_RGB15 && (int)MAV_PIX_RGB16 == (int)WG_VIDEO_FORMAT_RGB16
+          && (int)MAV_PIX_UYVY == (int)WG_VIDEO_FORMAT_UYVY && (int)MAV_PIX_YVYU == (int)WG_VIDEO_FORMAT_YVYU );
 
 static BOOL wg_parser_switch_on(void)
 {
@@ -2231,6 +2273,25 @@ static BOOL wg_parser_switch_on(void)
 static BOOL wg_video_switch_on(void)
 {
     const char *v = getenv( "MADEIRA_WG_VIDEO" );
+    return !(v && v[0] == '0' && !v[1]);
+}
+
+/* Each decoded video stream decodes ahead on a thread of its own, so a request
+ * for another stream on the same thread is not held up behind a picture
+ * (mav_ahead_main).  Off unless the game's settings say 1: it changes how every
+ * MP4 plays too, and those work (Madeira's own change to pull request 631). */
+static BOOL wg_video_ahead_switch_on(void)
+{
+    const char *v = getenv( "MADEIRA_WG_VIDEO_AHEAD" );
+    return v && v[0] == '1' && !v[1];
+}
+
+/* The WM reader's compressed samples of an ASF's WMV / WMA streams, for an
+ * application's own decoder (KiriKiri's movie plugin and the decoder DMOs).
+ * 0 refuses them as before: the reader then keeps its decoded streams. */
+static BOOL wg_compressed_switch_on(void)
+{
+    const char *v = getenv( "MADEIRA_WG_COMPRESSED" );
     return !(v && v[0] == '0' && !v[1]);
 }
 
@@ -2258,6 +2319,13 @@ static void wgp_configure(void)
 {
     BOOL video = wg_video_switch_on();
     enum mav_pixel_format native = wg_video_native_format();
+
+    mav_allow_compressed_asf( wg_compressed_switch_on() );
+    if (!wg_compressed_switch_on())
+        mav_log( "compressed ASF output disabled by MADEIRA_WG_COMPRESSED=0" );
+    mav_allow_video_ahead( wg_video_ahead_switch_on() );
+    if (wg_video_ahead_switch_on())
+        mav_log( "video decodes ahead on a thread of its own (MADEIRA_WG_VIDEO_AHEAD=1)" );
 
 #ifdef __APPLE__
     mav_configure( video, &mav_apple_video_backend, &mav_apple_audio_backend, native );
@@ -2341,7 +2409,7 @@ static NTSTATUS wgp_create( void *args )
     pthread_once( &wma_av_log_once, wma_install_av_log );
     pthread_once( &wgp_config_once, wgp_configure );
     if (!(parser = calloc( 1, sizeof(*parser) ))) return E_OUTOFMEMORY;
-    if (!(parser->core = mav_create( params->output_compressed )))
+    if (!(parser->core = mav_create( !!(params->flags & WG_PARSER_CREATE_FLAG_OUTPUT_COMPRESSED) )))
     {
         free( parser );
         return E_OUTOFMEMORY;
@@ -2449,6 +2517,8 @@ static NTSTATUS wgp_get_stream( void *args )
     return S_OK;
 }
 
+static NTSTATUS wgp_get_codec_format( wg_parser_stream_t handle, struct wg_format *format );
+
 static NTSTATUS wgp_get_current_format( wg_parser_stream_t handle, struct wg_format *format )
 {
     UINT32 index;
@@ -2459,6 +2529,9 @@ static NTSTATUS wgp_get_current_format( wg_parser_stream_t handle, struct wg_for
 
     if (!parser) return STATUS_INVALID_HANDLE;
     if (!format) return STATUS_INVALID_PARAMETER;
+    /* wg_parser.c: a compressed-output parser's pad has the compressed caps
+     * (what the WM reader enables a compressed-reading stream with) */
+    if (mav_can_pass_compressed( parser->core, index )) return wgp_get_codec_format( handle, format );
     /* wg_parser.c: a stream without caps reports an all-zero format (UNKNOWN) */
     memset( format, 0, sizeof(*format) );
     if (mav_stream_info( parser->core, index, &info )) return S_OK;
@@ -2512,6 +2585,42 @@ static NTSTATUS wgp_get_codec_format( wg_parser_stream_t handle, struct wg_forma
         format->u.audio.channels = info.native.channels;
         format->u.audio.rate = info.native.rate;
         return S_OK;
+    case MAV_CODEC_WMA:
+        /* what the WM reader's stream configuration (and a game reading the
+         * file's profile) describes the stream by */
+        memset( format, 0, sizeof(*format) );
+        format->major_type = WG_MAJOR_TYPE_AUDIO_WMA;
+        format->u.audio.version = info.version;
+        format->u.audio.bitrate = info.bitrate;
+        format->u.audio.rate = info.native.rate;
+        format->u.audio.depth = info.depth;
+        format->u.audio.channels = info.native.channels;
+        format->u.audio.block_align = info.block_align;
+        format->u.audio.codec_data_len = info.codec_data_len < sizeof(format->u.audio.codec_data) ? info.codec_data_len : sizeof(format->u.audio.codec_data);
+        memcpy( format->u.audio.codec_data, info.codec_data, format->u.audio.codec_data_len );
+        return S_OK;
+    case MAV_CODEC_SOFT_VIDEO:
+    {
+        static const wg_video_format wmv[] =
+        {
+            [MAV_WMV_WMV1] = WG_VIDEO_FORMAT_WMV1, [MAV_WMV_WMV2] = WG_VIDEO_FORMAT_WMV2,
+            [MAV_WMV_WMV3] = WG_VIDEO_FORMAT_WMV3, [MAV_WMV_WMVA] = WG_VIDEO_FORMAT_WMVA,
+            [MAV_WMV_WVC1] = WG_VIDEO_FORMAT_WVC1,
+        };
+        /* MS-MPEG4 has no wg_format, and MPEG-1/2 is not described as one
+         * here: the current (decoded) format stands in */
+        if (info.wmv == MAV_WMV_NONE || (unsigned)info.wmv >= ARRAY_SIZE(wmv)) return wgp_get_current_format( handle, format );
+        memset( format, 0, sizeof(*format) );
+        format->major_type = WG_MAJOR_TYPE_VIDEO_WMV;
+        format->u.video.format = wmv[info.wmv];
+        format->u.video.width = info.vnative.width;
+        format->u.video.height = info.vnative.height;
+        format->u.video.fps_n = info.vnative.fps_n;
+        format->u.video.fps_d = info.vnative.fps_d;
+        format->u.video.codec_data_len = info.codec_data_len < sizeof(format->u.video.codec_data) ? info.codec_data_len : sizeof(format->u.video.codec_data);
+        memcpy( format->u.video.codec_data, info.codec_data, format->u.video.codec_data_len );
+        return S_OK;
+    }
     case MAV_CODEC_H264:
         memset( format, 0, sizeof(*format) );
         format->major_type = WG_MAJOR_TYPE_VIDEO_H264;
@@ -2547,13 +2656,31 @@ static NTSTATUS wgp_enable( wg_parser_stream_t handle, const struct wg_format *f
     if (!format) return STATUS_INVALID_PARAMETER;
     if (mav_stream_info( parser->core, index, &info )) return VFW_E_WRONG_STATE;
 
+    if (format->major_type == WG_MAJOR_TYPE_VIDEO_WMV || format->major_type == WG_MAJOR_TYPE_AUDIO_WMA)
+    {
+        /* the demuxer's packets, as get_current_format describes them */
+        if ((format->major_type == WG_MAJOR_TYPE_VIDEO_WMV) != (info.type == MAV_STREAM_VIDEO))
+            status = MAV_E_PARAM;
+        else
+            status = mav_enable_compressed( parser->core, index );
+        if (status)
+        {
+            mav_disable( parser->core, index );
+            mav_log( "stream %u: enable refused: compressed output (major type %u) of %s", index,
+                     format->major_type, info.codec );
+            return wgp_status( status );
+        }
+        return S_OK;
+    }
+
     if (info.type == MAV_STREAM_VIDEO)
     {
         struct mav_video_output out;
 
         if (format->major_type != WG_MAJOR_TYPE_VIDEO)
         {
-            /* only decoded pictures are produced here; the stream stays disabled */
+            /* only decoded pictures and Windows Media packets are produced
+             * here; the stream stays disabled */
             mav_disable( parser->core, index );
             mav_log( "stream %u: enable refused: major type %u is not raw video", index, format->major_type );
             return STATUS_NOT_SUPPORTED;
@@ -2578,7 +2705,8 @@ static NTSTATUS wgp_enable( wg_parser_stream_t handle, const struct wg_format *f
 
         if (format->major_type != WG_MAJOR_TYPE_AUDIO)
         {
-            /* only decoded PCM is produced here; the stream stays disabled */
+            /* only decoded PCM and Windows Media packets are produced here;
+             * the stream stays disabled */
             mav_disable( parser->core, index );
             mav_log( "enable refused: major type %u is not PCM audio", format->major_type );
             return STATUS_NOT_SUPPORTED;
@@ -2735,7 +2863,12 @@ static NTSTATUS wgp_seek( void *args )
 static NTSTATUS wgp_create64( void *args )
 {
     const char *e = getenv( "MADEIRA_WG_64BIT" );
-    if (!(e && e[0] == '1')) return STATUS_NOT_IMPLEMENTED;
+    if (!(e && e[0] == '1'))
+    {
+        /* (log only) without this line a movie that is refused here leaves no trace */
+        mav_log( "failed: a 64-bit program wants to open a media file, but MADEIRA_WG_64BIT is not 1" );
+        return STATUS_NOT_IMPLEMENTED;
+    }
     return wgp_create( args );
 }
 
@@ -2980,7 +3113,7 @@ struct wg_parser_stream_get_tag_params32
     PTR32 size;
 };
 
-C_ASSERT( sizeof(struct wg_format) == 120 );
+C_ASSERT( sizeof(struct wg_format) == 196 );   /* 11.22: video codec_data grew from 64 to 140 bytes */
 C_ASSERT( sizeof(struct wg_parser_buffer) == 32 );
 C_ASSERT( offsetof(struct wg_parser_stream_seek_params, stop_flags) == 36 );
 C_ASSERT( offsetof(struct wg_parser_stream_notify_qos_params, timestamp) == 32 );

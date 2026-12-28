@@ -27,7 +27,7 @@ let cs2 = #"""
 0024:err:module:load_dll [dll-missing] rev=ml336 #2 L"winex11.drv" status=c0000135 -- note
 [srv-own] new_thread tid=008c pid=0088 requester=0024 request_unixfd=-1 rev=ml586
 008c:err:process:NtCreateUserProcess NtCreateUserProcess: image=L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive\\game\\bin\\win64\\cs2.exe" cmdline=L"x"
-[session-log] Steam game cs2.exe: logs/cs2.exe-2026-10-25_22-02-51.txt
+[session-log] Steam game cs2.exe: a player log
 [22:02:52.654] [INFO] [dock-report] launch-client-error=0
 [srv-own] new_thread tid=00ac pid=00a8 requester=008c request_unixfd=-1 rev=ml586
 [srv-own] new_thread tid=00b0 pid=00a8 requester=00ac request_unixfd=-1 rev=ml586
@@ -108,7 +108,7 @@ let faulted = LogSummary.facts(lines: [
 let faultedText = LogSummary.text(faulted, source: "test")
 for needle in ["FalloutNV.exe crashed: page fault on write access to 00000000 at address 00B57AA9.",
                "Madeira closed: iPadOS refused to run a program's code.", "Game details > Steam > Steam starts",
-               "Windows error 0xC000001D (an instruction this CPU lacks: try Game details > Compatibility > AVX and AVX2)",
+               "Windows error 0xC000001D (illegal instruction).",
                "Steam starts: the chosen program was not put in place (Nope.exe is not in the game's folder)"] {
     if !faultedText.contains(needle) { print(faultedText); fatalError("missing: \(needle)") }
 }
@@ -148,6 +148,17 @@ let healthyWindowText = LogSummary.text(healthyWindow, source: "test")
 assert(healthyWindowText.contains("Problems found: none") && !healthyWindowText.contains("could not reserve"))
 assert(!text.contains("could not be allocated") && !text.contains("could not reserve"))
 
+// (eac-stop-words) Easy Anti-Cheat's starter ends with 60105 (0xEAC9): Helldivers 2 on 0.2.231.
+let eac = LogSummary.facts(lines: [
+    "[WineProc] Target exe: C:\\madeira\\dockhost.exe",
+    #"00d4:err:process:NtCreateUserProcess NtCreateUserProcess: image=L"C:\\Helldivers 2\\start_protected_game.exe" cmdline=L"x""#,
+    "[srv-own] new_thread tid=00fc pid=00f8 requester=00d4 request_unixfd=-1 rev=ml586",
+    "00fc:err:process:NtTerminateProcess NtTerminateProcess(handle=0xffffffffffffffff, exit_code=0xeac9) syscalls=0 unix_calls=11346"])
+let eacText = LogSummary.text(eac, source: "test")
+assert(eacText.contains("! start_protected_game.exe stopped itself: Easy Anti-Cheat could not start."))
+assert(eacText.contains("exit code 60105 (Easy Anti-Cheat could not start)"))
+assert(!eacText.contains("none of the known signs") && !text.contains("Easy Anti-Cheat"))
+
 // A launch with no session leaves the last summary alone; a file is read across 1 MB chunks.
 let dir = URL(fileURLWithPath: CommandLine.arguments[1])
 let empty = dir.appendingPathComponent("empty.txt"), logFile = dir.appendingPathComponent("madeira-log.txt")
@@ -180,7 +191,7 @@ if not Path(SWIFTC).exists():
     print('SKIP: Swift compiler unavailable locally'); sys.exit(0)
 with tempfile.TemporaryDirectory(prefix='madeira-log-summary-') as directory:
     source = Path(directory) / 'main.swift'; binary = Path(directory) / 'check'
-    source.write_text('import Foundation\nenum MadeiraDock {\n' + report + '\n}\n'
+    source.write_text('import Foundation\nenum MadeiraConfig { static func flag(_ key: String, fallback: Bool = true) -> Bool { fallback } }\nenum MadeiraDock {\n' + report + '\n}\n'
                       + summary.replace('import Foundation\n', '', 1) + '\n' + checks)
     subprocess.run([SWIFTC, str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary), directory], check=True)

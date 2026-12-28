@@ -214,11 +214,16 @@ static BOOL slots_create(MadeiraGLPresenter *p, EAGLContext *ctx, int w, int h) 
         glBindTexture(GL_TEXTURE_2D, s->tex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+#if TARGET_OS_SIMULATOR
+        (void)ctx;
+        goto fail;
+#else
         if (![ctx texImageIOSurface:s->surface target:GL_TEXTURE_2D internalFormat:GL_RGBA
                               width:w height:h format:GL_BGRA_EXT type:GL_UNSIGNED_BYTE plane:0]) {
             GLLOG("texImageIOSurface %dx%d failed", w, h);
             goto fail;
         }
+#endif
         glGenFramebuffers(1, &s->fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s->fbo);
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
@@ -282,11 +287,64 @@ static BOOL pipeline_ensure(MadeiraGLPresenter *p, MTLPixelFormat format) {
 // readout and the launch checks that wait for a first frame see GL games too.
 static _Atomic uint64_t gl_present_count;
 extern uint64_t madeira_get_present_count(void);
+extern void madeira_game_pause_gate(void);
 extern void madeira_frame_mark(const void *layer);   // Winios.m: the overlay's frame times
 
-uint64_t madeira_frame_count(void) {
-    return madeira_get_present_count() + atomic_load_explicit(&gl_present_count, memory_order_relaxed);
+// fps-overlay-vulkan-presents (Nov 29): Vulkan presents (KosmicKrisp's Metal
+// WSI, used by d3d12 = vkd3d and vulkan = kosmickrisp games such as Elden Ring)
+// never pass DXMT or GL, so the FPS readout showed 0 for them. KosmicKrisp calls
+// madeira_vk_frame_presented (weak) after each presentDrawable.
+// env.MADEIRA_FPS_COUNT_VK = 0 leaves them out again.
+static _Atomic uint64_t vk_present_count;
+static _Atomic uint64_t vk_driver_calls;     // KosmicKrisp's own calls
+static int vk_count_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("MADEIRA_FPS_COUNT_VK"); on = !(e && e[0] == '0'); }
+    return on;
 }
+static void vk_count_frame(const void *layer) {
+    atomic_fetch_add_explicit(&vk_present_count, 1, memory_order_relaxed);
+    if (layer) madeira_frame_mark(layer);
+}
+void madeira_vk_frame_presented(const void *layer) {
+    if (!vk_count_on()) return;
+    atomic_fetch_add_explicit(&vk_driver_calls, 1, memory_order_relaxed);
+    vk_count_frame(layer);
+    madeira_game_pause_gate();   // pause-game: a Vulkan game waits after this picture (winemetal_unix.c)
+}
+
+// fps-count-moltenvk: MoltenVK (vulkan = moltenvk or metalvulkan) makes no such
+// call, so its games read 0 fps. win32u calls this after every vkQueuePresentKHR
+// of a window, whichever Vulkan library draws. While the library reports its own
+// frames (KosmicKrisp) this count stands back: it is used once the library has
+// reported none for `quiet` presents in a row. Off with MADEIRA_FPS_COUNT_VK = 0.
+void madeira_vk_window_presented(const void *layer) {
+    enum { quiet = 60 };
+    static _Atomic uint64_t seen;            // vk_driver_calls at the last present
+    static _Atomic int silent = quiet;       // presents since it last moved; a session starts out counted
+    static _Atomic int said;
+    if (!vk_count_on()) return;
+    uint64_t calls = atomic_load_explicit(&vk_driver_calls, memory_order_relaxed);
+    if (atomic_exchange_explicit(&seen, calls, memory_order_relaxed) != calls) {
+        atomic_store_explicit(&silent, 0, memory_order_relaxed);
+        return;
+    }
+    if (atomic_load_explicit(&silent, memory_order_relaxed) < quiet) {
+        atomic_fetch_add_explicit(&silent, 1, memory_order_relaxed);
+        return;
+    }
+    if (!atomic_exchange_explicit(&said, 1, memory_order_relaxed))
+        fprintf(stderr, "[fps-count-vk] rev=fps-count-moltenvk-1 this game's Vulkan frames are counted at the window "
+                        "(MADEIRA_FPS_COUNT_VK=0 leaves them out)\n");
+    vk_count_frame(layer);
+}
+
+uint64_t madeira_frame_count(void) {
+    return madeira_get_present_count() + atomic_load_explicit(&gl_present_count, memory_order_relaxed)
+         + atomic_load_explicit(&vk_present_count, memory_order_relaxed);
+}
+
+extern void winios_note_game_picture(void);   // Winios.m, cover-window
 
 // The presenter behind *state, created on first use for hwnd's layer.
 static MadeiraGLPresenter *presenter_get(void **state, void *hwnd) {
@@ -296,6 +354,7 @@ static MadeiraGLPresenter *presenter_get(void **state, void *hwnd) {
         if (!layer) return nil;
         p = [MadeiraGLPresenter new];
         p->layer = layer;
+        winios_note_game_picture();   // cover-window: the session has a picture now
         p->device = layer.device ?: MTLCreateSystemDefaultDevice();
         p->queue = [p->device newCommandQueue];
         p->queue.label = @"winios-gl present";
@@ -347,8 +406,13 @@ static BOOL present_slot(MadeiraGLPresenter *p, GLSlot *s, void *hwnd) {
     // the way DXMT applies it: the drawable is held for the frame time, and the
     // layer's drawable pool then holds the game to the cap.
     double minimum = gl_cap_frame_time();
+#if !TARGET_OS_SIMULATOR
     if (minimum > 0) [cb presentDrawable:drawable afterMinimumDuration:minimum];
-    else [cb presentDrawable:drawable];
+    else
+#else
+    (void)minimum;
+#endif
+    [cb presentDrawable:drawable];
     [cb commit];
     s->last = cb;
     atomic_fetch_add_explicit(&gl_present_count, 1, memory_order_relaxed);
