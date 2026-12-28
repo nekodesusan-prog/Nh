@@ -204,6 +204,9 @@ enum ExternalDisplay {
     /// accessory on a presented view controller (the Info.plist manifest and
     /// configurationForConnecting no longer trigger it). The registration must stay alive.
     @MainActor private static var registration: AnyObject?
+    #if MADEIRA_NO_IOS27_SDK
+    @MainActor private static var sdkNoticeLogged = false
+    #endif
 
     @MainActor static func registerAccessory(in scene: UIWindowScene) {
         guard enabled, registration == nil else { return }
@@ -211,6 +214,12 @@ enum ExternalDisplay {
             LogStore.shared.log("[display] TV accessory not registered: iOS below 27")
             return
         }
+        #if MADEIRA_NO_IOS27_SDK   // tools/build/package-ipa.sh sets it with an iOS 26 SDK, which does not declare the calls below
+        if !sdkNoticeLogged {   // this runs at every activation
+            sdkNoticeLogged = true
+            LogStore.shared.log("[display] TV accessory not registered: this copy was built with the iOS 26 SDK, so iOS 27 may only mirror to a TV")
+        }
+        #else
         guard let vc = scene.keyWindow?.rootViewController else {
             LogStore.shared.log("[display] TV accessory not registered: no root view controller yet")
             return
@@ -219,6 +228,7 @@ enum ExternalDisplay {
         cfg.delegateClass = ExternalDisplaySceneDelegate.self
         registration = vc.registerSceneAccessory(UISceneAccessory.externalNonInteractive(sceneConfiguration: cfg))
         LogStore.shared.log("[display] TV accessory registered (iOS 27)")
+        #endif
     }
 
     /// An external-display scene that connected before the delegate handled it.

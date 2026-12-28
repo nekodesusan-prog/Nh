@@ -36,7 +36,18 @@ fi
 rm -rf "$DERIVED" "$DIST/Payload"
 mkdir -p "$DIST"
 
+# GitHub's macOS runners have Xcode 26 only. The app's one iOS 27 call (MadeiraApp.swift,
+# registerAccessory) is left out there; with Xcode 27 or later nothing changes.
+swift_flags=''
+sdk_major=$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)
+if [[ "$sdk_major" -lt 27 ]]; then
+  echo "iOS SDK $sdk_major: building without the iOS 27 external-display registration"
+  swift_flags='-DMADEIRA_NO_IOS27_SDK'
+fi
+
+# IDEBuildingContinueBuildingAfterErrors: one run reports every file's errors.
 xcodebuild \
+  -IDEBuildingContinueBuildingAfterErrors=YES \
   -project "$ROOT/app/Madeira.xcodeproj" \
   -scheme Madeira \
   -configuration "$CONFIGURATION" \
@@ -47,6 +58,7 @@ xcodebuild \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY='' \
+  OTHER_SWIFT_FLAGS="\$(inherited) $swift_flags" \
   build
 
 [[ -d "$APP" ]] || { echo "ERROR: xcodebuild succeeded but Madeira.app is missing" >&2; exit 1; }
